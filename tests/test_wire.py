@@ -75,7 +75,7 @@ def test_commands_are_one_line_each():
     lines = [
         wire.encode(view),
         wire.encode(wire.Submit(task="t1", text="fix it\nand test it")),
-        wire.encode(wire.Abort(turn="u1")),
+        wire.encode(wire.Abort(turn="u1", note_for_next_prompt="The user stopped it.")),
     ]
     assert all("\n" not in line for line in lines)
     assert [json.loads(line) for line in lines] == [
@@ -83,5 +83,5 @@ def test_commands_are_one_line_each():
          "task": "fix the test", "page": "http://localhost:8790/abc/", "reach": "remote",
          "notice": ""},
         {"type": "submit", "task": "t1", "text": "fix it\nand test it"},
-        {"type": "abort", "turn": "u1"},
+        {"type": "abort", "turn": "u1", "note_for_next_prompt": "The user stopped it."},
     ]

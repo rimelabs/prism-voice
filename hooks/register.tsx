@@ -26,7 +26,7 @@ type SessionEvent =
 type BridgeCommand =
   | ({ type: 'view' } & Omit<PrismVoiceBand, 'voice'> & { voice: Exclude<PrismVoiceBand['voice'], 'stopped'> })
   | { type: 'submit'; task: string; text: string }
-  | { type: 'abort'; turn: string }
+  | { type: 'abort'; turn: string; note_for_next_prompt: string }
 
 /** A voice task's prompt, submitted and waiting for the turn that runs it. */
 type VoicePrompt = { task: string; text: string }
@@ -44,10 +44,18 @@ const band = atom({ plugin: 'prism-voice', key: 'band' } as const, null, { shape
 
 let bridge: Bridge | undefined
 
+// What the bridge asked to tell Claude Code with the next prompt it receives: that the band's
+// Stop stopped a request. An abort leaves no mark in the conversation, and a prompt stopped
+// before its first reply is read with the next one, which could then do it after all. It
+// outlives the bridge (/prism off still leaves the stopped prompt in the conversation) and goes
+// with one prompt only: whoever sends the next prompt takes it (takeNoteForNextPrompt).
+let noteForNextPrompt: string | undefined
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // A reload ended the bridge child; what the band held is stale.
     await update($, band, () => null)
+    noteForNextPrompt = undefined
     await $.command.register({
       name: 'prism',
       description: 'Talk to this session by voice (/prism off to stop)',
@@ -83,7 +91,9 @@ export const register: Register = (on, options) => {
     if (e.origin.kind === 'composer' && e.command === undefined && e.text.trim() !== '') {
       await send($, { type: 'typed', text: e.text })
     }
-    return next(e)
+    // A slash command is no prompt to the model, so the note waits for the next one.
+    const note = e.command === undefined && e.isMeta === undefined ? takeNoteForNextPrompt() : undefined
+    return next(note === undefined ? e : { ...e, context: [...(e.context ?? []), note] })
   })
 
   on('turn.start', async ($, e, next) => {
@@ -264,17 +274,30 @@ async function carryOut($: Engine, running: Bridge, line: string): Promise<void>
       await update($, band, () => shown)
       return
     }
-    case 'submit':
-      running.waiting.push({ task: command.task, text: command.text })
+    case 'submit': {
+      // The plugin's own prompt skips its own prompt.submit hook, and a plugin can't give it
+      // context: the note goes first in its text.
+      const note = takeNoteForNextPrompt()
+      const text = note === undefined ? command.text : `${note}\n\n${command.text}`
+      running.waiting.push({ task: command.task, text })
       // Resolves once the turn starts, which may be after the running one ends: not awaited.
-      void $.prompt.submit({ text: command.text, asUser: true }).catch(error =>
+      void $.prompt.submit({ text, asUser: true }).catch(error =>
         $.ui.log(`prism-voice: could not submit task ${command.task}: ${error}`),
       )
       return
-    case 'abort':
-      // Rejects when that turn already ended; the bridge hears the end from turn.complete.
-      void $.turn.abort({ turnId: command.turn }).catch(() => undefined)
+    }
+    case 'abort': {
+      // Rejects when that turn already ended; the bridge hears the end from turn.complete. A
+      // turn that ended on its own was not stopped, so its note is dropped.
+      const note = command.note_for_next_prompt
+      void $.turn.abort({ turnId: command.turn }).then(
+        () => {
+          if (note !== '') noteForNextPrompt = note
+        },
+        () => undefined,
+      )
       return
+    }
   }
 }
 
@@ -286,6 +309,13 @@ async function send($: Engine, event: SessionEvent): Promise<void> {
   await $.process.send({ token: running.child, text: JSON.stringify(event) + '\n' }).catch(error =>
     $.ui.log(`prism-voice: could not reach the bridge: ${error}`, { to: 'debug' }),
   )
+}
+
+/** The note for the next prompt, if one waits; it goes with that prompt and no other. */
+function takeNoteForNextPrompt(): string | undefined {
+  const note = noteForNextPrompt
+  noteForNextPrompt = undefined
+  return note
 }
 
 /** The voice task whose prompt this turn runs, matched by text; null for any other turn. */

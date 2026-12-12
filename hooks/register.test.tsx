@@ -210,6 +210,90 @@ test('an abort line stops that turn', async ($, on) => {
   expect(await aborted.promise).toBe('turn-3')
 })
 
+const STOPPED_NOTE = 'The user pressed Stop on this request before it finished: "Write a changelog".'
+
+/** The engine beneath the plugin: each prompt as it reaches the model, its context included. */
+function promptsReached(on: On) {
+  const reached: PromptSubmitInput[] = []
+  on('prompt.submit', (_, e) => {
+    reached.push(e)
+    return { text: e.text, context: e.context, origin: e.origin }
+  })
+  return reached
+}
+
+test('after the band\'s Stop, the next prompt Claude Code reads carries the note, and only that one', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const reached = promptsReached(on)
+  on('turn.abort', () => ({ value: undefined }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await startVoice($, clock)
+
+  bridge.say({ type: 'abort', turn: 'turn-3', note_for_next_prompt: STOPPED_NOTE })
+  await clock.settle()
+  await $.prompt.submit({ text: '/cost', origin: { kind: 'composer' }, wait: false, command: { name: 'cost', args: '' } })
+  bridge.say({ type: 'submit', task: 't2', text: 'Add a modulo function' })
+  await clock.settle()
+  await $.turn.start({ text: `${STOPPED_NOTE}\n\nAdd a modulo function`, turnId: 'turn-5' })
+  await $.prompt.submit({ text: 'and run the tests', origin: { kind: 'composer' }, wait: false })
+  await clock.settle()
+
+  // The turn that runs it is still the voice task's.
+  expect(bridge.of('turn.started').map(line => line.task)).toEqual(['t2'])
+
+  // The slash command is no prompt to the model; the spoken one after it carries the note, in
+  // its text, as a plugin can give its own prompt no context.
+  expect(reached.map(e => [e.text, e.context])).toEqual([
+    ['/cost', undefined],
+    [`${STOPPED_NOTE}\n\nAdd a modulo function`, undefined],
+    ['and run the tests', undefined],
+  ])
+})
+
+test('after the band\'s Stop, a prompt typed next carries the note as context', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const reached = promptsReached(on)
+  on('turn.abort', () => ({ value: undefined }))
+  await startVoice($, clock)
+
+  bridge.say({ type: 'abort', turn: 'turn-3', note_for_next_prompt: STOPPED_NOTE })
+  await clock.settle()
+  await $.prompt.submit({ text: 'rename foo to bar', origin: { kind: 'composer' }, wait: false })
+  bridge.say({ type: 'submit', task: 't2', text: 'Add a modulo function' })
+  await clock.settle()
+
+  expect(reached.map(e => [e.text, e.context])).toEqual([
+    ['rename foo to bar', [STOPPED_NOTE]],
+    ['Add a modulo function', undefined],
+  ])
+})
+
+test('a stop with no note, or one whose turn had already ended, adds nothing to the next prompt', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const reached = promptsReached(on)
+  on('turn.abort', (_, e) => {
+    if (e.turnId === 'turn-ended') throw new Error('turn-ended is not the running turn')
+    return { value: undefined }
+  })
+  await startVoice($, clock)
+
+  // Prism's stop tool: the user's own words go with the next voice request instead.
+  bridge.say({ type: 'abort', turn: 'turn-4', note_for_next_prompt: '' })
+  // The turn ended on its own before the band's Stop reached it: nothing was stopped.
+  bridge.say({ type: 'abort', turn: 'turn-ended', note_for_next_prompt: STOPPED_NOTE })
+  await clock.settle()
+  bridge.say({ type: 'submit', task: 't3', text: 'Commit the changes' })
+  await clock.settle()
+
+  expect(reached.map(e => [e.text, e.context])).toEqual([['Commit the changes', undefined]])
+})
+
 test('a permission no hook decided is announced to the bridge', async ($, on) => {
   engine(on)
   const clock = mock.clock(on)

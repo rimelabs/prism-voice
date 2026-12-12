@@ -222,9 +222,12 @@ class Submit:
 
 @dataclass(frozen=True)
 class Abort:
-    """Stop the running main-loop turn `turn`."""
+    """Stop the running main-loop turn `turn`. Claude Code's abort leaves no mark in its
+    conversation, and a prompt stopped before its first reply is read with the next one; so a
+    note_for_next_prompt other than "" goes with the next prompt, once, to say what stopped."""
 
     turn: str
+    note_for_next_prompt: str = ""
 
 
 Command = View | Submit | Abort

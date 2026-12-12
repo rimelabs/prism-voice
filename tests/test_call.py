@@ -133,7 +133,9 @@ async def test_a_stop_prism_asks_for_is_told_by_the_tools_reply_alone(monkeypatc
     async with running_call(monkeypatch, tmp_path, answer_by_s=0.3) as call:
         await voice_task(call, "rewrite the parser", "call_1", "u1")
         call.prism.tool_call("resp_2", "tool_1", "stop_claude_code", {})
-        assert await call.plugin.next("abort") == {"type": "abort", "turn": "u1"}
+        # The user's own words tell Claude Code: they open the next voice request.
+        assert await call.plugin.next("abort") == {"type": "abort", "turn": "u1",
+                                                   "note_for_next_prompt": ""}
         output = await call.prism.tool_output_for("tool_1")
         assert output["item"]["output"] == 'Stopped Claude Code\'s work on "rewrite the parser".'
         call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="aborted"))
@@ -157,7 +159,8 @@ async def test_stop_drops_a_queued_voice_task_and_aborts_it_if_its_turn_starts(
         # Claude Code had already queued the second prompt; it starts, and is aborted at once.
         call.desk.on_plugin_event(wire.TurnStarted(turn="u2", task=queued["task"],
                                                    text=queued["text"]))
-        assert await call.plugin.next("abort", 2) == {"type": "abort", "turn": "u2"}
+        assert await call.plugin.next("abort", 2) == {"type": "abort", "turn": "u2",
+                                                      "note_for_next_prompt": ""}
         output = await call.prism.tool_output_for("tool_1")
         assert output["item"]["output"].endswith("Dropped 1 waiting request.")
         await quiet()
@@ -332,7 +335,11 @@ async def test_the_bands_stop_aborts_the_running_turn(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         await voice_task(call, "rename the parser", "call_1", "u5")
         call.desk.on_plugin_event(wire.Stop())
-        assert await call.plugin.next("abort") == {"type": "abort", "turn": "u5"}
+        # A button has no words: the plugin puts this note on the next prompt Claude Code gets.
+        assert await call.plugin.next("abort") == {
+            "type": "abort", "turn": "u5", "note_for_next_prompt": (
+                'The user pressed Stop on this request before it finished: "rename the parser". '
+                "Don't pick it up again unless they ask.")}
         # No tool reply tells the user here: the delegation's answer does, once, and it is final.
         await call.prism.until(lambda: call.prism.answers("call_1"))
         assert call.prism.answers("call_1") == [
