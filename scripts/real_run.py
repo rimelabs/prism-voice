@@ -602,6 +602,13 @@ async def with_claude_code(args, out: Path, rime: Rime) -> None:
                 run.record("0-greeting", heard=greeting, band=run.screen("0-band-listening"))
                 for key in args.scenarios:
                     await SCENARIOS[key](run, project)
+                if args.linger_s:
+                    # Stays on the call, to hear what Prism says unasked: say, when a stopped
+                    # request's delegation times out.
+                    start = run.downlink.now
+                    await asyncio.sleep(args.linger_s)
+                    heard = await run.keep("9-linger", bytes(run.downlink.pcm[start:]))
+                    run.record("9-linger", seconds=args.linger_s, heard=heard)
             finally:
                 puller.cancel()
                 approver.cancel()
@@ -669,6 +676,8 @@ async def main() -> None:
     parser.add_argument("--chrome", help="a Chrome or Chromium to use instead of Playwright's")
     parser.add_argument("--scenarios", default="123456",
                         help="which scenarios to run, in the order given (default: 1-6)")
+    parser.add_argument("--linger-s", type=float, default=0,
+                        help="seconds to stay on the call after the scenarios, recording")
     parser.add_argument("--page-only", metavar="URL")
     parser.add_argument("--mic-wav", type=Path)
     args = parser.parse_args()
