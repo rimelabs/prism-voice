@@ -44,7 +44,7 @@ from .view import Panel
 
 PRODUCTION_URL = "wss://prism.api.rime.ai/v1/realtime"
 MAX_CONNECT_FAILURES = 5
-STOPPED_ANSWER = "Partial: Stopped before it finished, as the user asked."
+STOPPED_ANSWER = "Stopped before it finished, as the user asked."
 LATER = "I'll tell you the result when it's done."
 RESULT_INSTRUCTION = ("Tell the user in one or two short sentences what Claude Code's result "
                       "says. Don't read code, file paths or symbols aloud.")
@@ -75,6 +75,13 @@ class Delivery(Enum):
     ANSWER = "its delegation waits for the result"
     ANNOUNCE = "the result is announced when it comes"
     SETTLED = "nothing more is owed"
+
+
+class StoppedBy(Enum):
+    """Who stopped Claude Code's work, which decides what tells the user: once, either way."""
+
+    PRISM = "Prism's stop tool: Prism's reply to the tool's output tells the user"
+    BAND = "the band's Stop: the stopped request's delegation answer tells the user"
 
 
 @dataclass(eq=False)
@@ -138,7 +145,7 @@ class Desk:
         elif isinstance(event, wire.Mute):
             self.panel.mute(event.muted)
         elif isinstance(event, wire.Stop):
-            self.stop()
+            self.stop(StoppedBy.BAND)
         self.panel.work_from(self.board)
 
     def _finished(self, task: Task) -> None:
@@ -248,7 +255,7 @@ class Desk:
         if name == "check_claude_code":
             return self.board.status_text()
         if name == "stop_claude_code":
-            return self.stop()
+            return self.stop(StoppedBy.PRISM)
         if name == "call_claude_code" and self.settings.delegation is DelegationMode.TOOL:
             text = str(arguments.get("request") or "").strip()
             if not text:
@@ -258,16 +265,16 @@ class Desk:
                 "Claude Code is working on it. Its result will be told to you when it is done.")})
         return f"There is no tool named {name}."
 
-    def stop(self) -> str:
+    def stop(self, by: StoppedBy) -> str:
         """Stop the running turn (voice or typed) and drop the voice requests queued behind it."""
         running = self.board.running()
         dropped = self.board.queued_voice()
         for task in dropped:
             self.board.drop(task.id)
-            self._settle_stopped(task)
+            self._settle_stopped(task, by)
         if running is not None and running.turn is not None:
             self.plugin.send(wire.Abort(turn=running.turn))
-            self._settle_stopped(running)
+            self._settle_stopped(running, by)
         self.log("desk", "stop", running=running and running.id, dropped=[t.id for t in dropped])
         tail = (f" Dropped {len(dropped)} waiting request{'s' if len(dropped) != 1 else ''}."
                 if dropped else "")
@@ -275,14 +282,18 @@ class Desk:
             return "Claude Code wasn't working on anything." + tail
         return f"Stopped Claude Code's work on {running.label()}." + tail
 
-    def _settle_stopped(self, task: Task) -> None:
+    def _settle_stopped(self, task: Task, by: StoppedBy) -> None:
         request = self._requests.get(task.id)
         if request is None:
             return
-        if request.delivery is Delivery.ANSWER:
+        if request.delivery is Delivery.ANSWER and by is StoppedBy.BAND:
             self._answer(request, json.dumps({"answer": STOPPED_ANSWER}))
-        else:
-            request.delivery = Delivery.SETTLED
+            return
+        # Prism reports an answered delegation in a reply of its own, even after its reply to
+        # the stop tool said the same. Unanswered, the delegation times out, which Prism never
+        # reports (#4846's call reports).
+        self._cancel_deadline(request)
+        request.delivery = Delivery.SETTLED
 
     def _spawn(self, work: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(work)
@@ -307,7 +318,7 @@ def _answer_output(task: Task) -> str:
     if task.state is TaskState.FAILED:
         return json.dumps({"status": "failed"})
     if task.state is TaskState.STOPPED:
-        return json.dumps({"answer": "Partial: Stopped in the terminal before it finished."})
+        return json.dumps({"answer": "Stopped in the terminal before it finished."})
     return json.dumps({"answer": spoken(task.answer or "") or "Done."})
 
 

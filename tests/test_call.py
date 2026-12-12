@@ -41,6 +41,9 @@ async def test_first_update_turns_on_client_delegation(monkeypatch, tmp_path):
         assert session["delegation"]["client"] == {"timeout_ms": 300000}
         names = {tool["function"]["name"] for tool in session["tools"]}
         assert names == {"check_claude_code", "stop_claude_code"}
+        # Its reply to the tool's output says the work stopped; a line before it would repeat it.
+        assert ("call stop_claude_code right away, without saying anything first"
+                in session["instructions"])
 
 
 async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypatch, tmp_path):
@@ -99,18 +102,19 @@ async def test_check_answers_with_the_running_request_and_its_last_step(monkeypa
         assert '"make the tests pass"' in output and "ran npm test" in output
 
 
-async def test_stop_aborts_the_running_turn_and_answers_its_delegation(monkeypatch, tmp_path):
-    async with running_call(monkeypatch, tmp_path) as call:
+async def test_a_stop_prism_asks_for_is_told_by_the_tools_reply_alone(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path, answer_by_s=0.3) as call:
         await voice_task(call, "rewrite the parser", "call_1", "u1")
         call.prism.tool_call("resp_2", "tool_1", "stop_claude_code", {})
         assert await call.plugin.next("abort") == {"type": "abort", "turn": "u1"}
-        await call.prism.until(lambda: call.prism.answers("call_1"))
-        assert call.prism.answers("call_1") == [
-            {"answer": "Partial: Stopped before it finished, as the user asked."}]
-        # Claude Code then ends the turn as aborted; nothing more goes to Prism for it.
+        output = await call.prism.tool_output_for("tool_1")
+        assert output["item"]["output"] == 'Stopped Claude Code\'s work on "rewrite the parser".'
         call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="aborted"))
-        await quiet()
-        assert len(call.prism.answers("call_1")) == 1 and call.prism.proactive_replies() == []
+        await asyncio.sleep(0.6)  # Past the delegation's answer deadline.
+        # Prism reports an answered delegation on its own, after the tool's reply said it
+        # already. Unanswered, the delegation times out, which Prism never reports.
+        assert call.prism.answers("call_1") == []
+        assert call.prism.proactive_replies() == []
 
 
 async def test_stop_drops_a_queued_voice_task_and_aborts_it_if_its_turn_starts(
@@ -127,9 +131,10 @@ async def test_stop_drops_a_queued_voice_task_and_aborts_it_if_its_turn_starts(
         call.desk.on_plugin_event(wire.TurnStarted(turn="u2", task=queued["task"],
                                                    text=queued["text"]))
         assert await call.plugin.next("abort", 2) == {"type": "abort", "turn": "u2"}
-        await call.prism.until(lambda: call.prism.answers("call_2"))
-        assert call.prism.answers("call_2") == [
-            {"answer": "Partial: Stopped before it finished, as the user asked."}]
+        output = await call.prism.tool_output_for("tool_1")
+        assert output["item"]["output"].endswith("Dropped 1 waiting request.")
+        await quiet()
+        assert call.prism.answers("call_1") == [] and call.prism.answers("call_2") == []
 
 
 async def test_a_permission_prompt_answers_the_open_delegation_early(monkeypatch, tmp_path):
@@ -301,9 +306,19 @@ async def test_the_bands_stop_aborts_the_running_turn(monkeypatch, tmp_path):
         await voice_task(call, "rename the parser", "call_1", "u5")
         call.desk.on_plugin_event(wire.Stop())
         assert await call.plugin.next("abort") == {"type": "abort", "turn": "u5"}
+        # No tool reply tells the user here: the delegation's answer does, once, and it is final.
         await call.prism.until(lambda: call.prism.answers("call_1"))
         assert call.prism.answers("call_1") == [
-            {"answer": "Partial: Stopped before it finished, as the user asked."}]
+            {"answer": "Stopped before it finished, as the user asked."}]
+
+
+async def test_a_stop_in_the_terminal_answers_the_delegation_as_final(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "rename the parser", "call_1", "u6")
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u6", answer="", reason="aborted"))
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        assert call.prism.answers("call_1") == [
+            {"answer": "Stopped in the terminal before it finished."}]
 
 
 async def test_when_the_page_leaves_the_band_asks_for_it_again(monkeypatch, tmp_path):
