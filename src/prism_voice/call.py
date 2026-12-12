@@ -180,6 +180,11 @@ class Desk:
         # Claude Code's suggested next prompt, once Prism offered it; the next voice request
         # says it was offered, as "yes" alone means nothing to Claude Code.
         self._offered: str | None = None
+        # When Prism last said something, and last asked the user something. Its first line
+        # after a result reads the result out; a question there is most often the result's own
+        # offer of the next step, which Claude Code's suggestion repeats.
+        self._prism_spoke_at: float | None = None
+        self._prism_asked_at: float | None = None
         self.speech = Speech(voice=settings.voice)
         self.ending = Ending.ON
         self._confirm_until = 0.0
@@ -266,22 +271,54 @@ class Desk:
             self.announcer.announce(_voice_result(task), RESULT_INSTRUCTION)
 
     def _suggested(self, text: str) -> None:
-        """Claude Code's guess at the user's next prompt. Prism offers it only right after a
-        voice request's result, and only while nothing else has happened since: no new task,
-        no word from the user. A typed request's suggestion is in the terminal already."""
+        """Claude Code's guess at the user's next prompt. Prism offers it right after it reads
+        out a voice request's result, unless it asked something there, and only while nothing
+        else has happened: no new task, no word from the user. A typed request's suggestion is
+        in the terminal already."""
         last = self.board.latest()
-        if (last is None or last.origin is not Origin.VOICE or last.state is not TaskState.DONE
-                or self._clock() - (last.ended_at or 0.0) > SUGGESTION_FRESH_S):
+        if last is None or last.origin is not Origin.VOICE or last.state is not TaskState.DONE:
             return
+        result_at = last.ended_at or 0.0
         heard = self.user_lines.heard
+
+        def fresh() -> bool:
+            return self._clock() - result_at <= SUGGESTION_FRESH_S
+
+        if not fresh():
+            return
+
+        def still_due() -> bool:
+            if self.board.latest() is not last or self.user_lines.heard != heard or not fresh():
+                return False
+            if self._prism_asked_since(result_at):
+                # Prism read the result out with a question; offering this too asks twice.
+                self.log("desk", "offer.skipped", text=text)
+                return False
+            return True
 
         def offered() -> None:
             self._offered = text
 
+        # The suggestion often comes before Prism has started reading the result out.
         self.announcer.announce(
             f'Claude Code suggests the user\'s next request could be: "{text}"', OFFER_INSTRUCTION,
-            still_due=lambda: self.board.latest() is last and self.user_lines.heard == heard,
+            still_due=still_due, ready=lambda: self._prism_spoke_since(result_at),
             on_noted=offered)
+
+    def prism_said(self, text: str) -> None:
+        """A line Prism said, as its text; empty when its reply only called a tool."""
+        if not text.strip():
+            return
+        self.recap.prism_said(text)
+        self._prism_spoke_at = self._clock()
+        if "?" in text:
+            self._prism_asked_at = self._prism_spoke_at
+
+    def _prism_spoke_since(self, moment: float) -> bool:
+        return self._prism_spoke_at is not None and self._prism_spoke_at >= moment
+
+    def _prism_asked_since(self, moment: float) -> bool:
+        return self._prism_asked_at is not None and self._prism_asked_at >= moment
 
     def _permission_waiting(self, change: PermissionWaiting) -> None:
         request = self._requests.get(change.task.id) if change.task else None
@@ -885,7 +922,7 @@ class VoiceCall:
             announcer.user_finished(p.item_id)
             user_lines.user_transcribed(p.item_id, None)
         elif isinstance(p, r.TextDone):
-            self.desk.recap.prism_said(p.text)
+            self.desk.prism_said(p.text)
             self.log("prism", "assistant.text", text=p.text)
         elif isinstance(p, r.ResponseStarted):
             announcer.reply_started(p.response.response_id)
