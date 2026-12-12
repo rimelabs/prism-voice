@@ -2,6 +2,7 @@
 
     plugin ──events──► Desk ──Submit / Abort / View──► plugin   (Claude Code, through the plugin)
                         │  TaskBoard: what Claude Code does
+                        │  UserLines: the user's words a voice request is cut from
                         │  VoiceRequests: how each voice request's result reaches the user
                         │  Announcer: notes and announcements into Prism's conversation
                         │  Panel: what Claude Code's band shows, mute included
@@ -10,7 +11,7 @@
 
 The Desk outlives calls: a task can run while the page is closed, and its result is announced
 on the next call. A VoiceCall carries the page's audio, routes Prism's events to the
-conversation, the Announcer and the tool rounds, and reconnects when Prism closes an idle
+UserLines, the Announcer and the tool rounds, and reconnects when Prism closes an idle
 conversation.
 """
 
@@ -37,7 +38,7 @@ from .instructions import (
     prism_tools,
 )
 from .page_audio import BrowserPlayback, MicSource
-from .prism_socket import Conversation, DelegatingSocket, connect_with_delegation
+from .prism_socket import DelegatingSocket, UserLines, connect_with_delegation
 from .spoken import spoken
 from .tasks import Origin, PermissionWaiting, Task, TaskBoard, TaskState
 from .view import Panel
@@ -101,7 +102,7 @@ class Desk:
         self.plugin = plugin
         self.log = log
         self.board = TaskBoard()
-        self.conversation = Conversation()
+        self.user_lines = UserLines()
         self.announcer = Announcer(settings.quiet_s, log)
         self.panel = Panel(plugin)
         self._requests: dict[str, VoiceRequest] = {}  # By task id.
@@ -178,8 +179,7 @@ class Desk:
         self._spawn(self._take_delegation(delegation_id, socket))
 
     async def _take_delegation(self, delegation_id: str, socket: DelegatingSocket) -> None:
-        await self.conversation.wait_for_transcripts(self.settings.transcript_wait_s)
-        text = self.conversation.take_request()
+        text = await self.user_lines.take(self.settings.transcript_wait_s)
         if not text:
             await self._send(socket, delegation_id, json.dumps({"answer": (
                 "Partial: Nothing went to Claude Code: no request was heard. Ask the user what "
@@ -252,6 +252,9 @@ class Desk:
 
     # --- Prism's client tools ----------------------------------------------------------------
     async def on_tool_call(self, name: str, arguments: dict[str, Any]) -> str:
+        if name in ("check_claude_code", "stop_claude_code"):
+            # The words that asked for a check or a stop are no part of the next request.
+            self._spawn(self.user_lines.set_aside(self.settings.transcript_wait_s))
         if name == "check_claude_code":
             return self.board.status_text()
         if name == "stop_claude_code":
@@ -534,19 +537,18 @@ class VoiceCall:
     def _on_event(self, event: r.SessionEvent) -> None:
         p = event.payload
         announcer = self.desk.announcer
-        conversation = self.desk.conversation
+        user_lines = self.desk.user_lines
         if isinstance(p, r.SpeechStarted):
             announcer.user_started(p.item_id)
-            conversation.user_started(p.item_id)
+            user_lines.user_started(p.item_id)
         elif isinstance(p, r.TranscriptFinal):
             announcer.user_finished(p.item_id)
-            conversation.user_transcribed(p.item_id, p.text)
+            user_lines.user_transcribed(p.item_id, p.text)
             self.log("prism", "user.transcript", item=p.item_id, text=p.text)
         elif isinstance(p, r.TranscriptFailed):
             announcer.user_finished(p.item_id)
-            conversation.user_transcribed(p.item_id, None)
+            user_lines.user_transcribed(p.item_id, None)
         elif isinstance(p, r.TextDone):
-            conversation.add("agent", p.text)
             self.log("prism", "assistant.text", text=p.text)
         elif isinstance(p, r.ResponseStarted):
             announcer.reply_started(p.response.response_id)

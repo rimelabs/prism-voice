@@ -54,6 +54,36 @@ async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypat
         assert submit["text"] == "add a test for the parser"
 
 
+async def test_prisms_own_lines_never_reach_claude_code(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        say(call.prism, "item_1", "fix it")
+        call.prism.agent_said("resp_q", "Do you mean the failing parser test?")
+        say(call.prism, "item_2", "yes, that one")
+        call.prism.delegate("resp_1", "call_1")
+        submit = await call.plugin.next("submit")
+        # Prism's question stays out, so "that one" loses what it pointed at.
+        assert submit["text"] == "fix it\nyes, that one"
+
+
+async def test_words_a_stop_or_a_check_answered_stay_out_of_the_next_request(
+        monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "rewrite the parser", "call_1", "u1")
+        say(call.prism, "item_2", "how's it going?")
+        call.prism.tool_call("resp_2", "tool_2", "check_claude_code", {})
+        await call.prism.tool_output_for("tool_2")
+        # A transcript can come after the call it caused.
+        call.prism.user_started("item_3")
+        call.prism.tool_call("resp_3", "tool_3", "stop_claude_code", {})
+        call.prism.user_said("item_3", "stop, never mind")
+        await call.prism.tool_output_for("tool_3")
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="aborted"))
+        say(call.prism, "item_4", "commit the changes")
+        call.prism.delegate("resp_4", "call_4")
+        submit = await call.plugin.next("submit", 2)
+        assert submit["text"] == "commit the changes"
+
+
 async def test_the_result_answers_the_delegation_once_and_asks_for_no_reply(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         await voice_task(call, "add a test for the parser", "call_1", "u1")
