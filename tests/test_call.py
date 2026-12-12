@@ -65,23 +65,20 @@ async def test_prisms_own_lines_never_reach_claude_code(monkeypatch, tmp_path):
         assert submit["text"] == "fix it\nyes, that one"
 
 
-async def test_words_a_stop_or_a_check_answered_stay_out_of_the_next_request(
-        monkeypatch, tmp_path):
+async def test_a_stops_words_open_the_next_request(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         await voice_task(call, "rewrite the parser", "call_1", "u1")
-        say(call.prism, "item_2", "how's it going?")
-        call.prism.tool_call("resp_2", "tool_2", "check_claude_code", {})
+        # A transcript can come after the tool call it caused.
+        call.prism.user_started("item_2")
+        call.prism.tool_call("resp_2", "tool_2", "stop_claude_code", {})
+        call.prism.user_said("item_2", "stop, never mind that")
         await call.prism.tool_output_for("tool_2")
-        # A transcript can come after the call it caused.
-        call.prism.user_started("item_3")
-        call.prism.tool_call("resp_3", "tool_3", "stop_claude_code", {})
-        call.prism.user_said("item_3", "stop, never mind")
-        await call.prism.tool_output_for("tool_3")
         call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="aborted"))
-        say(call.prism, "item_4", "commit the changes")
-        call.prism.delegate("resp_4", "call_4")
+        say(call.prism, "item_3", "commit the changes")
+        call.prism.delegate("resp_3", "call_3")
         submit = await call.plugin.next("submit", 2)
-        assert submit["text"] == "commit the changes"
+        # Claude Code's abort leaves no mark; these words tell it the parser rewrite is off.
+        assert submit["text"] == "stop, never mind that\ncommit the changes"
 
 
 async def test_the_result_answers_the_delegation_once_and_asks_for_no_reply(monkeypatch, tmp_path):

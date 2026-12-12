@@ -143,11 +143,9 @@ async def connect_with_delegation(
 
 class UserLines:
     """What the user said, transcribed, in order. A request takes the lines said since the last
-    request; a stop or a progress check sets its own words aside, as they are no part of the
-    next request. Prism's own lines are left out: Claude Code gets the user's words.
-
-    A delegation or a tool call can come before the transcript of the turn that caused it, so
-    both wait for transcripts first, up to transcript_wait_s."""
+    request; Prism's own lines are left out. A stop's words stay in: Claude Code's abort leaves
+    no mark, so "stop, never mind that" in the next request is how it learns the stopped work
+    is not wanted."""
 
     def __init__(self) -> None:
         self._lines: list[str] = []
@@ -168,26 +166,17 @@ class UserLines:
 
     async def take(self, transcript_wait_s: float) -> str:
         """The user's lines since the last take, at most the last REQUEST_LINES, one a line.
-        Waits until every turn is transcribed and one line is new: the request's own words."""
-        await self._wait_until(
-            lambda: not self._untranscribed and len(self._lines) > self._taken, transcript_wait_s)
+
+        A delegation can come before the transcript of the turn that caused it, so this first
+        waits, up to transcript_wait_s, until every turn the user started is transcribed and
+        one line is new since the last take."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(transcript_wait_s):
+                while self._untranscribed or len(self._lines) == self._taken:
+                    self._changed.clear()
+                    await self._changed.wait()
         new = self._lines[self._taken:]
         self._taken = len(self._lines)
         # A turn that never gets a transcript must not hold up every later take.
         self._untranscribed.clear()
         return "\n".join(new[-REQUEST_LINES:])
-
-    async def set_aside(self, transcript_wait_s: float) -> None:
-        """Drop the lines said so far from the next take. Waits only for the turns already
-        started, which hold the words that asked; it must not swallow the next request."""
-        started = set(self._untranscribed)
-        await self._wait_until(lambda: not started & self._untranscribed, transcript_wait_s)
-        self._taken = len(self._lines)
-        self._untranscribed -= started
-
-    async def _wait_until(self, done: Callable[[], bool], timeout_s: float) -> None:
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(timeout_s):
-                while not done():
-                    self._changed.clear()
-                    await self._changed.wait()
