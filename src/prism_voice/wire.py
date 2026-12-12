@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from typing import Any
 
 TURN_END_REASONS = ("answer", "aborted", "refusal", "error")
@@ -82,7 +83,20 @@ class OpenWindow:
     """The user ran /prism again: show the voice window."""
 
 
-PluginEvent = Typed | TurnStarted | TurnStep | TurnEnded | Permission | SessionState | OpenWindow
+@dataclass(frozen=True)
+class Mute:
+    """The band's Mute or Unmute button."""
+
+    muted: bool
+
+
+@dataclass(frozen=True)
+class Stop:
+    """The band's Stop button: stop what Claude Code is doing."""
+
+
+PluginEvent = (Typed | TurnStarted | TurnStep | TurnEnded | Permission | SessionState
+               | OpenWindow | Mute | Stop)
 
 
 def _text(event: dict[str, Any], key: str) -> str:
@@ -103,6 +117,13 @@ def _one_of(event: dict[str, Any], key: str, allowed: tuple[str, ...]) -> str:
     value = _text(event, key)
     if value not in allowed:
         raise WireError(f"{event.get('type')}: {key} {value!r} is not one of {allowed}")
+    return value
+
+
+def _flag(event: dict[str, Any], key: str) -> bool:
+    value = event.get(key)
+    if not isinstance(value, bool):
+        raise WireError(f"{event.get('type')}: {key} must be true or false")
     return value
 
 
@@ -142,17 +163,53 @@ def parse_event(line: str) -> PluginEvent:
                             _optional_text(event, "waiting_for"))
     if kind == "open":
         return OpenWindow()
+    if kind == "mute":
+        return Mute(_flag(event, "muted"))
+    if kind == "stop":
+        return Stop()
     raise WireError(f"unknown event type {kind!r}")
 
 
 # --- Bridge → plugin: what the bridge asks of the session -----------------------------------
 
 
-@dataclass(frozen=True)
-class Ready:
-    """The bridge serves the voice window at url."""
+class Voice(StrEnum):
+    """The call, as the band shows it."""
 
-    url: str
+    WAITING_FOR_PAGE = "waiting for page"  # Served; the voice page is not open.
+    CONNECTING = "connecting"  # The page is open; Prism is connecting or reconnecting.
+    LISTENING = "listening"
+    SPEAKING = "speaking"  # The page is playing Prism's reply.
+    CLOSED = "closed"  # Prism refused or failed, or the bridge can't run; `notice` says why.
+
+
+class Work(StrEnum):
+    """Claude Code, as the band shows it."""
+
+    IDLE = "idle"
+    WORKING = "working"
+    CONFIRM = "confirm"  # A permission prompt waits in the terminal.
+
+
+class Reach(StrEnum):
+    """How the user gets to the voice page."""
+
+    WINDOW = "window"  # The bridge opened it as an app window on this computer.
+    LINK = "link"  # This computer, but no browser window was opened: the user opens the link.
+    REMOTE = "remote"  # Claude Code runs on another machine: the link, through a forwarded port.
+
+
+@dataclass(frozen=True)
+class View:
+    """What Claude Code's band shows: the whole state, sent again whenever it changes."""
+
+    voice: Voice
+    muted: bool
+    work: Work
+    task: str  # The running request, short; "" when none.
+    page: str  # The voice page's URL; "" before it is served.
+    reach: Reach
+    notice: str  # A problem to show; "" when none.
 
 
 @dataclass(frozen=True)
@@ -170,16 +227,9 @@ class Abort:
     turn: str
 
 
-@dataclass(frozen=True)
-class Status:
-    """A short line for Claude Code's status line."""
+Command = View | Submit | Abort
 
-    text: str
-
-
-Command = Ready | Submit | Abort | Status
-
-_COMMAND_TYPES = {Ready: "ready", Submit: "submit", Abort: "abort", Status: "status"}
+_COMMAND_TYPES = {View: "view", Submit: "submit", Abort: "abort"}
 
 
 def encode(command: Command) -> str:

@@ -8,9 +8,14 @@ Settings come from the environment the plugin sets:
   PRISM_VOICE_PRISM_URL     Prism's /v1/realtime URL (default: Rime's production endpoint)
   PRISM_VOICE_DELEGATION    client (Prism's client delegation) or tool (an ordinary tool)
   PRISM_VOICE_VOICE         a Prism voice; empty for Prism's default
-  PRISM_VOICE_LOG_DIR       where the JSONL event log goes
-  PRISM_VOICE_NO_WINDOW     set to open no window (tests, a remote box)
+  PRISM_VOICE_PORT          the voice page's port on 127.0.0.1 (default 8790; 0 for any free one)
+  PRISM_VOICE_DATA_DIR      where logs and the app window's browser profile go
+  PRISM_VOICE_LOG_DIR       where the JSONL event log goes, if not under the data folder
+  PRISM_VOICE_NO_WINDOW     set to open no window (tests)
   RIME_API_KEY              the Rime API key; not needed for a Prism on this machine
+
+The port is fixed by default so it can be forwarded once (ssh -L, VS Code) and the browser
+keeps its mic permission for the page's origin between sessions.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ import asyncio
 import os
 import secrets
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -28,11 +34,15 @@ from . import wire
 from .call import PRODUCTION_URL, CallSettings, Desk
 from .eventlog import EventLog
 from .server import Bridge
+from .view import Panel
 from .window import open_window
 
+DEFAULT_PORT = 8790
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
-NO_KEY = ("prism: no Rime API key. Set it with /config (prism-voice, Rime API key) "
-          "or RIME_API_KEY, then run /prism again.")
+NO_KEY = ("No Rime API key. Set it with /config (prism-voice, Rime API key) or RIME_API_KEY, "
+          "then run /prism again.")
+REACH_BY_WINDOW = {"app window": wire.Reach.WINDOW, "browser tab": wire.Reach.WINDOW,
+                   "remote": wire.Reach.REMOTE}
 
 
 class StdoutPlugin:
@@ -46,10 +56,18 @@ class StdoutPlugin:
         self._stream.flush()
 
 
+def port_from(environ: Mapping[str, str]) -> int:
+    value = environ.get("PRISM_VOICE_PORT", "").strip()
+    return int(value) if value else DEFAULT_PORT
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("PRISM_VOICE_DATA_DIR") or os.environ.get("CLAUDE_PLUGIN_DATA")
+                or Path.home() / ".cache" / "prism-voice")
+
+
 def settings_from_env() -> CallSettings:
-    log_dir = os.environ.get("PRISM_VOICE_LOG_DIR") or str(
-        Path(os.environ.get("CLAUDE_PLUGIN_DATA") or Path.home() / ".cache" / "prism-voice")
-        / "logs")
+    log_dir = os.environ.get("PRISM_VOICE_LOG_DIR") or str(data_dir() / "logs")
     return CallSettings(
         prism_url=os.environ.get("PRISM_VOICE_PRISM_URL") or PRODUCTION_URL,
         delegation=os.environ.get("PRISM_VOICE_DELEGATION") or "client",
@@ -66,37 +84,49 @@ def rime_key_for(settings: CallSettings) -> str | None:
     return "local" if urlparse(settings.prism_url).hostname in LOCAL_HOSTS else None
 
 
-async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> None:
+async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> int:
+    """Serves the voice page until stdin closes; the exit status."""
     log = EventLog(settings.log_dir, "bridge")
     desk = Desk(settings, plugin, log)
     bridge = Bridge(settings, desk, rime_key=rime_key, log=log, token=secrets.token_urlsafe(16))
     runner = web.AppRunner(bridge.app(), access_log=None)
     await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", int(os.environ.get("PRISM_VOICE_PORT") or 0))
-    await site.start()
+    port = port_from(os.environ)
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", port)
+        await site.start()
+    except OSError as error:
+        log("bridge", "port.busy", port=port, error=str(error))
+        desk.panel.call(wire.Voice.CLOSED, (
+            f"Port {port} is in use, maybe by /prism in another session. Close that, or set "
+            "another port in /config (prism-voice, Port)."))
+        await runner.cleanup()
+        await desk.close()
+        log.close()
+        return 2
     port = site._server.sockets[0].getsockname()[1]
-    url = f"http://127.0.0.1:{port}/{bridge.token}/"
+    # localhost, not 127.0.0.1: the name a forwarded port is opened under too.
+    url = f"http://localhost:{port}/{bridge.token}/"
     log("bridge", "ready", port=port, prism=settings.prism_url,
         delegation=settings.delegation.value, log=str(log.path))
-    plugin.send(wire.Ready(url=url))
-    show_window(url, plugin)
+    show_page(url, desk.panel)
     try:
-        await read_events(desk, url, plugin, log)
+        await read_events(desk, url, log)
     finally:
         await bridge.close()
         await desk.close()
         await runner.cleanup()
         log("bridge", "exit")
         log.close()
+    return 0
 
 
-def show_window(url: str, plugin: StdoutPlugin) -> None:
-    how = open_window(url)
-    where = "opened" if how in ("app window", "browser tab") else "open it at"
-    plugin.send(wire.Status(text=f"prism: voice window {where} {url}"))
+def show_page(url: str, panel: Panel) -> None:
+    how = open_window(url, data_dir() / "browser")
+    panel.page_served(url, REACH_BY_WINDOW.get(how, wire.Reach.LINK))
 
 
-async def read_events(desk: Desk, url: str, plugin: StdoutPlugin, log) -> None:
+async def read_events(desk: Desk, url: str, log) -> None:
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=1 << 22)
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
@@ -108,7 +138,7 @@ async def read_events(desk: Desk, url: str, plugin: StdoutPlugin, log) -> None:
             print(f"prism-voice: refused a line from the plugin: {error}", file=sys.stderr)
             continue
         if isinstance(event, wire.OpenWindow):
-            show_window(url, plugin)
+            show_page(url, desk.panel)
         else:
             desk.on_plugin_event(event)
 
@@ -120,10 +150,10 @@ def main() -> None:
     settings = settings_from_env()
     rime_key = rime_key_for(settings)
     if rime_key is None:
-        plugin.send(wire.Status(text=NO_KEY))
+        Panel(plugin).call(wire.Voice.CLOSED, NO_KEY)
         sys.exit(2)
     try:
-        asyncio.run(serve(settings, rime_key, plugin))
+        sys.exit(asyncio.run(serve(settings, rime_key, plugin)))
     except KeyboardInterrupt:
         pass
 

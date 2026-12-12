@@ -48,11 +48,18 @@ def test_open_window():
     assert wire.parse_event('{"type":"open"}') == wire.OpenWindow()
 
 
+def test_the_bands_buttons():
+    assert wire.parse_event('{"type":"mute","muted":true}') == wire.Mute(muted=True)
+    assert wire.parse_event('{"type":"mute","muted":false}') == wire.Mute(muted=False)
+    assert wire.parse_event('{"type":"stop"}') == wire.Stop()
+
+
 @pytest.mark.parametrize("line", [
     '{"type":"turn.begun","turn":"u1"}',          # an unknown type
     '{"type":"turn.ended","turn":"u1"}',          # a missing field
     '{"type":"turn.ended","turn":"u1","answer":"x","reason":"later"}',  # an unknown reason
     '{"type":"typed","text":5}',                   # a field of the wrong type
+    '{"type":"mute","muted":"yes"}',               # mute takes a boolean
     'not json',
     '["typed"]',
 ])
@@ -62,16 +69,19 @@ def test_anything_unreadable_is_refused(line):
 
 
 def test_commands_are_one_line_each():
+    view = wire.View(voice=wire.Voice.LISTENING, muted=False, work=wire.Work.WORKING,
+                     task="fix the test", page="http://localhost:8790/abc/",
+                     reach=wire.Reach.REMOTE, notice="")
     lines = [
-        wire.encode(wire.Ready(url="http://127.0.0.1:5000/abc/")),
+        wire.encode(view),
         wire.encode(wire.Submit(task="t1", text="fix it\nand test it")),
         wire.encode(wire.Abort(turn="u1")),
-        wire.encode(wire.Status(text="prism: listening")),
     ]
     assert all("\n" not in line for line in lines)
     assert [json.loads(line) for line in lines] == [
-        {"type": "ready", "url": "http://127.0.0.1:5000/abc/"},
+        {"type": "view", "voice": "listening", "muted": False, "work": "working",
+         "task": "fix the test", "page": "http://localhost:8790/abc/", "reach": "remote",
+         "notice": ""},
         {"type": "submit", "task": "t1", "text": "fix it\nand test it"},
         {"type": "abort", "turn": "u1"},
-        {"type": "status", "text": "prism: listening"},
     ]

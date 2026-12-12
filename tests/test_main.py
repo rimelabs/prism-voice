@@ -11,12 +11,16 @@ import os
 import sys
 from pathlib import Path
 
+import socket
+
 import aiohttp
 from aiohttp import web
 from fakes import FakePrism
 
+from prism_voice.__main__ import DEFAULT_PORT, port_from
+
 ROOT = Path(__file__).resolve().parents[1]
-COMMAND_TYPES = {"ready", "submit", "abort", "status"}
+COMMAND_TYPES = {"view", "submit", "abort"}
 
 
 async def fake_prism_server(prisms: list[FakePrism]):
@@ -63,7 +67,8 @@ async def test_the_bridge_child_speaks_json_lines_and_answers_a_delegation(tmp_p
     prisms: list[FakePrism] = []
     runner, prism_url = await fake_prism_server(prisms)
     env = {**os.environ, "PRISM_VOICE_PRISM_URL": prism_url, "PRISM_VOICE_NO_WINDOW": "1",
-           "PRISM_VOICE_LOG_DIR": str(tmp_path / "logs"), "PYTHONPATH": str(ROOT / "src")}
+           "PRISM_VOICE_DATA_DIR": str(tmp_path), "PRISM_VOICE_PORT": "0",
+           "PYTHONPATH": str(ROOT / "src")}
     env.pop("RIME_API_KEY", None)  # A local Prism needs no key.
     child = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "prism_voice", env=env, cwd=tmp_path,
@@ -71,9 +76,11 @@ async def test_the_bridge_child_speaks_json_lines_and_answers_a_delegation(tmp_p
         stderr=asyncio.subprocess.PIPE)
     seen: list[str] = []
     try:
-        ready = await read_command(child.stdout, "ready", seen)
-        assert seen[0] == seen[-1], "the first line the plugin reads is ready"
-        url = ready["url"]
+        view = await read_command(child.stdout, "view", seen)
+        assert seen[0] == seen[-1], "the first line the plugin reads is the view"
+        assert (view["voice"], view["reach"]) == ("waiting for page", "link")
+        url = view["page"]
+        assert url.startswith("http://localhost:")
         origin = url.split("/", 3)[:3]
         async with aiohttp.ClientSession() as http:
             async with http.ws_connect(url + "ws", headers={"Origin": "/".join(origin)}) as page:
@@ -111,20 +118,65 @@ async def test_the_bridge_child_speaks_json_lines_and_answers_a_delegation(tmp_p
         await runner.cleanup()
 
 
-async def test_without_a_key_for_a_remote_prism_it_says_so_and_exits(tmp_path):
-    env = {**os.environ, "PRISM_VOICE_PRISM_URL": "wss://prism.example/v1/realtime",
-           "PRISM_VOICE_NO_WINDOW": "1", "PRISM_VOICE_LOG_DIR": str(tmp_path / "logs"),
-           "PYTHONPATH": str(ROOT / "src")}
+async def run_to_exit(tmp_path, **overrides) -> tuple[int, list[dict]]:
+    env = {**os.environ, "PRISM_VOICE_NO_WINDOW": "1", "PRISM_VOICE_DATA_DIR": str(tmp_path),
+           "PYTHONPATH": str(ROOT / "src"), **overrides}
     env.pop("RIME_API_KEY", None)
     child = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "prism_voice", env=env, cwd=tmp_path,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE)
-    async with asyncio.timeout(10):
-        out, _ = await child.communicate()
-    assert child.returncode == 2
-    [line] = out.decode().splitlines()
-    status = json.loads(line)
-    assert status["type"] == "status" and "Rime API key" in status["text"]
-    with contextlib.suppress(ProcessLookupError):
-        child.kill()
+    try:
+        async with asyncio.timeout(10):
+            out, _ = await child.communicate()
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            child.kill()
+    return child.returncode, [json.loads(line) for line in out.decode().splitlines()]
+
+
+async def test_without_a_key_for_a_remote_prism_it_says_so_and_exits(tmp_path):
+    code, lines = await run_to_exit(tmp_path,
+                                    PRISM_VOICE_PRISM_URL="wss://prism.example/v1/realtime")
+    assert code == 2
+    [view] = lines
+    assert view["type"] == "view" and view["voice"] == "closed"
+    assert "Rime API key" in view["notice"]
+
+
+async def test_a_busy_port_is_named_and_the_bridge_exits(tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        code, lines = await run_to_exit(tmp_path, PRISM_VOICE_PRISM_URL="ws://127.0.0.1:9/v1",
+                                        PRISM_VOICE_PORT=str(port))
+    assert code == 2
+    [view] = lines
+    assert view["voice"] == "closed" and f"Port {port} is in use" in view["notice"]
+
+
+def test_the_port_is_fixed_unless_set():
+    assert port_from({}) == DEFAULT_PORT == 8790
+    assert port_from({"PRISM_VOICE_PORT": "9001"}) == 9001
+    assert port_from({"PRISM_VOICE_PORT": ""}) == DEFAULT_PORT
+
+
+async def test_on_another_machine_the_view_asks_for_the_link_through_a_forwarded_port(tmp_path):
+    env = {**os.environ, "PRISM_VOICE_PRISM_URL": "ws://127.0.0.1:9/v1/realtime",
+           "PRISM_VOICE_DATA_DIR": str(tmp_path), "PRISM_VOICE_PORT": "0",
+           "SSH_CONNECTION": "10.0.0.2 52144 10.0.0.9 22", "PYTHONPATH": str(ROOT / "src")}
+    env.pop("PRISM_VOICE_NO_WINDOW", None)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "prism_voice", env=env, cwd=tmp_path,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+    try:
+        view = await read_command(child.stdout, "view", [])
+        assert (view["voice"], view["reach"]) == ("waiting for page", "remote")
+        child.stdin.close()
+        async with asyncio.timeout(5):
+            await child.wait()
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            child.kill()

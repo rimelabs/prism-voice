@@ -1,22 +1,17 @@
-// The voice window: mic in, Prism's voice out, the transcript, and one line on Claude Code.
+// The voice page: the mic and the speaker of a Prism call. Nothing else: the call's state and
+// its controls (Mute, Stop) are in Claude Code's band, above the prompt.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
 
-// The mic's one state. "held" is push-to-talk: muted, but Space is down.
-const Mic = { OFF: "off", LIVE: "live", MUTED: "muted", HELD: "held" };
-let mic = Mic.OFF;
-let micNode = null;
-let micStream = null;
-let micCtx = null;
-
 let ws = null;
-let ended = false; // The call is over; keep that on screen.
+let over = false; // The call is over; keep its last status on screen.
 let playCtx = null;
 let gain = null;
 let cursor = 0; // When the last scheduled reply audio ends, in playCtx time.
+let micCtx = null;
+let micStream = null;
 const outputs = new Map(); // Reply outputs being played, by output id.
-const lines = new Map(); // Transcript elements, by item id.
 
 // --- Connection ---------------------------------------------------------------------------
 
@@ -25,7 +20,7 @@ function connect() {
   ws.binaryType = "arraybuffer";
   ws.onmessage = (event) => handle(JSON.parse(event.data));
   ws.onclose = () => {
-    if (!ended) setStatus("Disconnected. Run /prism to talk again.", "bad");
+    if (!over) setStatus("Disconnected. Run /prism in Claude Code to talk again.", "bad");
     callOver();
   };
 }
@@ -37,10 +32,6 @@ function send(message) {
 function handle(m) {
   switch (m.type) {
     case "status": return onStatus(m);
-    case "transcript": return onTranscript(m);
-    case "task": return onTask(m);
-    case "permission": return $("work").classList.toggle("waiting", m.waiting);
-    case "note": return addLine("note", m.text);
     case "audio.open": return outputs.set(m.output, { id: m.output, sources: [], chunks: [], done: false });
     case "audio": return playChunk(m);
     case "audio.end": return endOutput(m.output);
@@ -55,91 +46,69 @@ function setStatus(text, kind) {
 }
 
 function onStatus(m) {
-  if (ended) return;
-  if (m.state === "ready") {
-    setStatus("Ready", "ready");
-    $("mic").disabled = false;
-  } else if (m.state === "starting") {
+  if (over) return;
+  if (m.state === "connecting") {
     setStatus("Connecting to Prism…");
-  } else if (m.state === "reconnecting") {
-    setStatus("Reconnecting…");
+  } else if (m.state === "listening") {
+    setStatus("Connected. Talk to Claude Code.", "live");
+    start();
   } else {
-    ended = true;
-    const said = { ended: "Call ended.", busy: m.detail, closed: m.detail };
-    setStatus(said[m.state] || m.state, "bad");
+    over = true;
+    setStatus(m.detail || "A call is already open for this session.", "bad");
     callOver();
   }
 }
 
 function callOver() {
-  for (const id of ["mic", "stop", "end-call"]) $(id).disabled = true;
+  $("start").hidden = true;
   stopAll();
   if (micStream) for (const track of micStream.getTracks()) track.stop();
   if (micCtx) micCtx.close();
-  micNode = micStream = micCtx = null;
-  mic = Mic.OFF;
+  micStream = micCtx = null;
 }
 
-function endCall() {
-  ended = true;
-  setStatus("Call ended. Run /prism to talk again.", "bad");
-  if (ws && ws.readyState === WebSocket.OPEN) send({ type: "end" });
-  else if (ws) ws.close();
-  callOver();
-}
+// --- Starting the mic and the speaker -----------------------------------------------------
 
-// --- Mic ----------------------------------------------------------------------------------
-
-function setMic(state) {
-  mic = state;
-  if (micNode) micNode.port.postMessage({ muted: state === Mic.MUTED });
-  const button = $("mic");
-  button.textContent = { off: "Start", live: "Mute", muted: "Unmute", held: "Talking…" }[state];
-  button.className = state === Mic.MUTED ? "muted" : state === Mic.OFF ? "" : "live";
-}
-
-async function startMic() {
-  ensurePlayback();
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-  });
-  if (ended) { for (const track of stream.getTracks()) track.stop(); return; }
-  const ctx = new AudioContext();
-  micStream = stream;
-  micCtx = ctx;
-  await ctx.audioWorklet.addModule("mic-worklet.js");
-  micNode = new AudioWorkletNode(ctx, "mic-capture");
-  // A muted mic still sends frames, of silence: Prism needs a steady stream to judge turns.
-  micNode.port.onmessage = (event) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(event.data); };
-  const sink = ctx.createGain();
-  sink.gain.value = 0;
-  ctx.createMediaStreamSource(stream).connect(micNode);
-  micNode.connect(sink).connect(ctx.destination);
-  setMic(Mic.LIVE);
-}
-
-function pressMic() {
-  if (mic === Mic.OFF) return startMic().catch((error) => addLine("note", `Mic: ${error.message}`));
-  setMic(mic === Mic.LIVE ? Mic.MUTED : Mic.LIVE);
-}
-
-document.addEventListener("keydown", (event) => {
-  if (event.code !== "Space" || event.repeat || event.target.tagName === "BUTTON") return;
-  if (mic === Mic.MUTED) { event.preventDefault(); setMic(Mic.HELD); }
-});
-document.addEventListener("keyup", (event) => {
-  if (event.code === "Space" && mic === Mic.HELD) setMic(Mic.MUTED);
-});
-
-// --- Reply audio --------------------------------------------------------------------------
-
-function ensurePlayback() {
-  if (playCtx) return;
+// Starts both at once when the browser lets audio play without a click (the app window the
+// bridge opens does); otherwise the Start button resumes them.
+async function start() {
+  if (micCtx || over) return;
   playCtx = new AudioContext();
   gain = playCtx.createGain();
   gain.connect(playCtx.destination);
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+  } catch (error) {
+    setStatus(`No microphone: ${error.message}`, "bad");
+    return;
+  }
+  micCtx = new AudioContext();
+  await micCtx.audioWorklet.addModule("mic-worklet.js");
+  const node = new AudioWorkletNode(micCtx, "mic-capture");
+  node.port.onmessage = (event) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(event.data); };
+  const sink = micCtx.createGain();
+  sink.gain.value = 0;
+  micCtx.createMediaStreamSource(micStream).connect(node);
+  node.connect(sink).connect(micCtx.destination);
+  if (playCtx.state === "running" && micCtx.state === "running") return audioReady();
+  $("start").hidden = false;
+  setStatus("Click Start to turn on the mic and the speaker.");
+}
+
+async function audioReady() {
+  $("start").hidden = true;
+  setStatus("Connected. Talk to Claude Code.", "live");
   send({ type: "can_play" }); // Audio can play now, so Prism may greet.
 }
+
+$("start").onclick = async () => {
+  await Promise.all([playCtx.resume(), micCtx.resume()]);
+  audioReady();
+};
+
+// --- Reply audio --------------------------------------------------------------------------
 
 function playChunk(m) {
   const out = outputs.get(m.output);
@@ -147,18 +116,18 @@ function playChunk(m) {
   const bytes = Uint8Array.from(atob(m.pcm), (c) => c.charCodeAt(0));
   const pcm = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
   const ms = (pcm.length / m.rate) * 1000;
-  if (!playCtx) { out.chunks.push({ start: null, ms }); return; }
+  if (!playCtx || playCtx.state !== "running") { out.chunks.push({ start: null, ms }); return; }
   const buffer = playCtx.createBuffer(1, pcm.length, m.rate);
   const channel = buffer.getChannelData(0);
   for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
   const source = playCtx.createBufferSource();
   source.buffer = buffer;
   source.connect(gain);
-  const start = Math.max(playCtx.currentTime + 0.03, cursor);
-  source.start(start);
-  cursor = start + buffer.duration;
+  const begin = Math.max(playCtx.currentTime + 0.03, cursor);
+  source.start(begin);
+  cursor = begin + buffer.duration;
   out.sources.push(source);
-  out.chunks.push({ start, ms });
+  out.chunks.push({ start: begin, ms });
 }
 
 function playedMs(out) {
@@ -212,46 +181,5 @@ function stopAll() {
   outputs.clear();
   if (playCtx) cursor = playCtx.currentTime;
 }
-
-// --- Transcript and Claude Code's line ----------------------------------------------------
-
-function addLine(kind, text) {
-  const el = document.createElement("div");
-  el.className = `line ${kind}`;
-  el.textContent = text;
-  $("transcript").appendChild(el);
-  el.scrollIntoView({ block: "end" });
-  return el;
-}
-
-function onTranscript(m) {
-  const key = m.item ? `${m.role}:${m.item}` : null;
-  let el = key && lines.get(key);
-  if (!el) {
-    el = addLine(m.role, "");
-    if (key) lines.set(key, el);
-  }
-  if (m.final) {
-    el.textContent = m.text;
-    el.classList.remove("partial");
-  } else {
-    el.textContent += m.delta;
-    el.classList.add("partial");
-  }
-  el.scrollIntoView({ block: "end" });
-}
-
-function onTask(m) {
-  const by = m.origin === "voice" ? "said" : m.origin === "typed" ? "typed" : "other";
-  const what = m.request ? `“${m.request}” (${by})` : "a turn";
-  const step = m.state === "running" && m.step ? ` — ${m.step}` : "";
-  $("task").textContent = `${m.state}: ${what}${step}`;
-}
-
-// --- Controls -----------------------------------------------------------------------------
-
-$("mic").onclick = pressMic;
-$("stop").onclick = () => send({ type: "stop" });
-$("end-call").onclick = endCall;
 
 connect();

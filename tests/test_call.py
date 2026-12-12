@@ -222,3 +222,73 @@ async def test_tool_mode_offers_call_claude_code_and_announces_the_result(monkey
                                                  reason="answer"))
         await call.prism.until(lambda: call.prism.proactive_replies())
         assert any("Added the test." in note for note in call.prism.system_notes())
+
+
+# --- The band's view and buttons ---------------------------------------------------------------
+
+
+def voices(call) -> list[str]:
+    seen = [view["voice"] for view in call.plugin.of("view")]
+    return [v for i, v in enumerate(seen) if i == 0 or seen[i - 1] != v]
+
+
+async def test_the_view_is_listening_then_speaking_while_the_page_plays(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.prism.agent_spoke("resp_hi")
+        opened = await call.page.wait_for(lambda m: m.get("type") == "audio.open")
+        await call.page.wait_for(lambda m: m.get("type") == "audio.end")
+        assert voices(call)[-1] == "speaking"
+        call.page.push({"type": "played", "output": opened["output"], "played_ms": 200})
+        async with asyncio.timeout(2):
+            while voices(call)[-1] != "listening":
+                await asyncio.sleep(0.02)
+        assert voices(call) == ["connecting", "listening", "speaking", "listening"]
+
+
+async def test_the_view_follows_claude_codes_work(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.desk.on_plugin_event(wire.Typed("run the tests"))
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None, text="run the tests"))
+        call.desk.on_plugin_event(wire.Permission(tool="Bash", target="npm test"))
+        call.desk.on_plugin_event(wire.SessionState("waiting", "permission prompt"))
+        call.desk.on_plugin_event(wire.SessionState("busy", None))
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Green.", reason="answer"))
+        work = [(view["work"], view["task"]) for view in call.plugin.of("view")]
+        work = [w for i, w in enumerate(work) if i == 0 or work[i - 1] != w]
+        assert work == [("idle", ""), ("working", "run the tests"), ("confirm", "run the tests"),
+                        ("working", "run the tests"), ("idle", "")]
+
+
+async def test_muted_the_mic_reaches_prism_as_silence(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        speech = b"\x10\x20" * 320  # 20 ms of 16 kHz PCM16 that is not silence.
+        call.page.push(speech)
+        await call.prism.until(lambda: len(call.prism.audio) >= len(speech))
+        call.desk.on_plugin_event(wire.Mute(muted=True))
+        assert call.plugin.of("view")[-1]["muted"] is True
+        heard = len(call.prism.audio)
+        call.page.push(speech)
+        await call.prism.until(lambda: len(call.prism.audio) >= heard + len(speech))
+        assert bytes(call.prism.audio[heard:]) == bytes(len(speech))
+        call.desk.on_plugin_event(wire.Mute(muted=False))
+        call.page.push(speech)
+        await call.prism.until(lambda: len(call.prism.audio) >= heard + 2 * len(speech))
+        assert bytes(call.prism.audio[heard + len(speech):]) == speech
+
+
+async def test_the_bands_stop_aborts_the_running_turn(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "rename the parser", "call_1", "u5")
+        call.desk.on_plugin_event(wire.Stop())
+        assert await call.plugin.next("abort") == {"type": "abort", "turn": "u5"}
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        assert call.prism.answers("call_1") == [
+            {"answer": "Partial: Stopped before it finished, as the user asked."}]
+
+
+async def test_when_the_page_leaves_the_band_asks_for_it_again(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.page.close()
+        async with asyncio.timeout(5):
+            while voices(call)[-1] != "waiting for page":
+                await asyncio.sleep(0.02)

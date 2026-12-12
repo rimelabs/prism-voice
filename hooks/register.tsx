@@ -1,8 +1,13 @@
+import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface as Engine, PluginOptions, Register } from 'claude-code'
+
+import type { PrismVoiceBand } from '../types'
 
 // The plugin is a relay. It runs the voice bridge (src/prism_voice) as a held child, tells it
 // what happens in this session, one JSON line per event on its stdin, and carries out what
-// the bridge asks on its stdout: submit a prompt, stop a turn, show a status line.
+// the bridge asks on its stdout: submit a prompt, stop a turn, show the band. The band above
+// the prompt is the call's display and its controls (Mute, Stop) on every surface; the voice
+// page in the browser is only the mic and the speaker.
 // The wire protocol is src/prism_voice/wire.py; all call state lives in the bridge.
 
 /** What the plugin tells the bridge. */
@@ -14,29 +19,35 @@ type SessionEvent =
   | { type: 'permission'; tool: string; target: string }
   | { type: 'state'; status: string; waiting_for: string | null }
   | { type: 'open' }
+  | { type: 'mute'; muted: boolean }
+  | { type: 'stop' }
 
 /** What the bridge asks of the session. */
 type BridgeCommand =
-  | { type: 'ready'; url: string }
+  | ({ type: 'view' } & Omit<PrismVoiceBand, 'voice'> & { voice: Exclude<PrismVoiceBand['voice'], 'stopped'> })
   | { type: 'submit'; task: string; text: string }
   | { type: 'abort'; turn: string }
-  | { type: 'status'; text: string }
 
 /** A voice task's prompt, submitted and waiting for the turn that runs it. */
 type VoicePrompt = { task: string; text: string }
 
-/**
- * The running bridge: its child, the voice prompts whose turns have not started, and the last
- * status line it showed, which says why when it exits on its own (no key, Prism unreachable).
- */
-type Bridge = { child: Child; waiting: VoicePrompt[]; lastStatus?: string }
+/** The running bridge: its child, and the voice prompts whose turns have not started. */
+type Bridge = { child: Child; waiting: VoicePrompt[] }
 
 const STEP_TEXT_LIMIT = 2000
+const DEFAULT_PORT = 8790
+const BRIDGE_EXITED = 'The voice bridge exited.'
+
+// What the band draws: the bridge's last view, `stopped` once it exits, null with voice off.
+// Change the tag when the view's fields change: an older value outlives a reload.
+const band = atom({ plugin: 'prism-voice', key: 'band' } as const, null, { shape: 'band-1' })
 
 let bridge: Bridge | undefined
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
+    // A reload ended the bridge child; what the band held is stale.
+    await update($, band, () => null)
     await $.command.register({
       name: 'prism',
       description: 'Talk to this session by voice (/prism off to stop)',
@@ -54,10 +65,10 @@ export const register: Register = (on, options) => {
     }
     if (bridge !== undefined) {
       await send($, { type: 'open' })
-      return { text: 'Prism voice is running; showing its window.' }
+      return { text: 'Prism voice is running; its controls are above the prompt.' }
     }
     await startBridge($, options)
-    return { text: 'Starting Prism voice…' }
+    return { text: 'Starting Prism voice. Its controls are above the prompt.' }
   })
 
   on('session.end', async ($, e, next) => {
@@ -112,20 +123,88 @@ export const register: Register = (on, options) => {
     }
     return answer
   })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const shown = await read($, band)
+    if (shown === null || e.props.hasSurvey) return next(e)
+    const { Box, Button, Link, Text } = $.ui.resolve(e)
+    const isLive = shown.voice === 'listening' || shown.voice === 'speaking'
+    const work = workLine(shown)
+
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" gap={1}>
+          {shown.voice === 'waiting for page' ? (
+            <Box flexDirection="row" gap={1}>
+              <Text>Prism: open</Text>
+              <Link href={shown.page} />
+              <Text>{pageHint(shown)}</Text>
+            </Box>
+          ) : (
+            <Text>{voiceLine(shown)}</Text>
+          )}
+          {isLive && (
+            <Button
+              key="mute"
+              label={shown.muted ? 'Unmute' : 'Mute'}
+              onPress={async () => {
+                const now = await read($, band)
+                await send($, { type: 'mute', muted: !(now?.muted ?? false) })
+              }}
+            />
+          )}
+          {work !== undefined && <Button key="stop" label="Stop" onPress={() => send($, { type: 'stop' })} />}
+        </Box>
+        {work !== undefined && <Text>{work}</Text>}
+      </Box>
+    )
+  })
+}
+
+function voiceLine(shown: PrismVoiceBand): string {
+  switch (shown.voice) {
+    case 'waiting for page':
+      return `Prism: open ${shown.page}`
+    case 'connecting':
+      return 'Prism: connecting…'
+    case 'listening':
+    case 'speaking':
+      return `Prism: ${shown.voice}${shown.muted ? ' (mic muted)' : ''}`
+    case 'closed':
+      return `Prism: ${shown.notice}`
+    case 'stopped':
+      return `Prism voice stopped: ${shown.notice} /prism to start it again.`
+  }
+}
+
+/** What follows the page's link: where to open it. */
+function pageHint(shown: PrismVoiceBand): string {
+  if (shown.reach === 'window') return 'if its window did not open.'
+  if (shown.reach === 'link') return 'to talk.'
+  const port = new URL(shown.page).port || String(DEFAULT_PORT)
+  return `on your computer. VS Code forwards the port; over SSH: ssh -L ${port}:localhost:${port} <this host>`
+}
+
+/** Claude Code's line, while it has something the Stop button would stop. */
+function workLine(shown: PrismVoiceBand): string | undefined {
+  if (shown.voice === 'stopped' || shown.work === 'idle') return undefined
+  if (shown.work === 'confirm') return 'Claude Code: waiting for your OK in the terminal'
+  return `Claude Code: working on “${shown.task}”`
 }
 
 async function startBridge($: Engine, options: PluginOptions): Promise<void> {
   const root = $.plugin.root
-  const data = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
   const env: Record<string, string> = {
     PRISM_VOICE_PRISM_URL: String(options.prism_url ?? ''),
     PRISM_VOICE_DELEGATION: String(options.delegation ?? 'client'),
     PRISM_VOICE_VOICE: String(options.voice ?? ''),
+    PRISM_VOICE_PORT: String(options.port ?? DEFAULT_PORT),
   }
   // The key travels in the environment only: argv is visible to every user of the machine.
   const key = String(options.rime_api_key ?? '').trim()
   if (key !== '') env.RIME_API_KEY = key
-  if (data) env.PRISM_VOICE_LOG_DIR = `${data}/logs`
+  const data = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
+  if (data) env.PRISM_VOICE_DATA_DIR = data
 
   const { token } = await $.process.open({
     argv: ['uv', 'run', '--project', root, '--frozen', '--quiet', '--no-dev', 'prism-voice-bridge'],
@@ -140,8 +219,8 @@ async function startBridge($: Engine, options: PluginOptions): Promise<void> {
 async function stopBridge($: Engine): Promise<void> {
   const stopping = bridge
   bridge = undefined
+  await update($, band, () => null)
   if (stopping !== undefined) await $.process.close({ token: stopping.child }).catch(() => undefined)
-  $.ui.status(undefined)
 }
 
 /** Reads the bridge's stdout until it exits, carrying out each command line. */
@@ -157,16 +236,21 @@ async function relay($: Engine, running: Bridge): Promise<void> {
     }
     const lines = (partial + piece.text).split('\n')
     partial = lines.pop() ?? ''
-    for (const line of lines) if (line.trim() !== '') carryOut($, running, line)
+    for (const line of lines) if (line.trim() !== '') await carryOut($, running, line)
   }
   if (bridge === running) {
+    // It exited on its own: keep its last word (no key, a busy port) where the person sees it.
     bridge = undefined
-    if (running.lastStatus !== undefined) $.ui.log(running.lastStatus)
-    $.ui.status('prism: voice stopped; /prism to start it again')
+    const last = await read($, band)
+    const notice = last?.notice || BRIDGE_EXITED
+    $.ui.log(`prism-voice: ${notice}`)
+    await update($, band, () => ({
+      voice: 'stopped', muted: false, work: 'idle', task: '', page: '', reach: 'link', notice,
+    }))
   }
 }
 
-function carryOut($: Engine, running: Bridge, line: string): void {
+async function carryOut($: Engine, running: Bridge, line: string): Promise<void> {
   let command: BridgeCommand
   try {
     command = JSON.parse(line) as BridgeCommand
@@ -175,13 +259,11 @@ function carryOut($: Engine, running: Bridge, line: string): void {
     return
   }
   switch (command.type) {
-    case 'ready':
-      // The bridge shows the window's address in its own status line.
+    case 'view': {
+      const { type: _, ...shown } = command
+      await update($, band, () => shown)
       return
-    case 'status':
-      running.lastStatus = command.text
-      $.ui.status(command.text)
-      return
+    }
     case 'submit':
       running.waiting.push({ task: command.task, text: command.text })
       // Resolves once the turn starts, which may be after the running one ends: not awaited.

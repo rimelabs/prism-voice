@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 from rimelabs_sdk import realtime as r
@@ -109,14 +109,21 @@ class BrowserOutput:
 
 
 class BrowserPlayback:
-    """The runner's speaker. Audio goes to the page; receipts come back from it."""
+    """The runner's speaker. Audio goes to the page; receipts come back from it.
 
-    def __init__(self, display: Display):
+    The page is playing from the first output opened until the last one's receipt:
+    on_playing(True) and on_playing(False) mark those two moments.
+    """
+
+    def __init__(self, display: Display, on_playing: Callable[[bool], None] = lambda _: None):
         self.display = display
+        self._on_playing = on_playing
         self._outputs: dict[str, BrowserOutput] = {}
 
     def open(self, output: r.OutputRef) -> BrowserOutput:
         output_id = f"{output.response.response_id}:{output.item_id}"
+        if not self._outputs:
+            self._on_playing(True)
         self._outputs[output_id] = BrowserOutput(output_id, self.display)
         self.display.show({"type": "audio.open", "output": output_id})
         return self._outputs[output_id]
@@ -132,9 +139,13 @@ class BrowserPlayback:
         output = self._outputs.pop(output_id, None)
         if output is not None and isinstance(played_ms, (int, float)):
             output.receive(played_ms)
+        if output is not None and not self._outputs:
+            self._on_playing(False)
 
     async def stop(self) -> None:
         self.display.show({"type": "audio.stop"})
         for output in self._outputs.values():
             output.give_up()
-        self._outputs.clear()
+        if self._outputs:
+            self._outputs.clear()
+            self._on_playing(False)

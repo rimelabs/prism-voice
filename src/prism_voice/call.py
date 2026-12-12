@@ -1,21 +1,22 @@
 """The bridge's two halves: the Desk (the session's life) and the VoiceCall (one page's call).
 
-    plugin ──events──► Desk ──Submit / Abort──► plugin          (Claude Code, through the plugin)
+    plugin ──events──► Desk ──Submit / Abort / View──► plugin   (Claude Code, through the plugin)
                         │  TaskBoard: what Claude Code does
                         │  VoiceRequests: how each voice request's result reaches the user
                         │  Announcer: notes and announcements into Prism's conversation
+                        │  Panel: what Claude Code's band shows, mute included
                         ▼
-    page ◄──audio, transcript──► VoiceCall ◄──► Prism          (one page connection)
+    page ◄──mic, speaker──► VoiceCall ◄──► Prism               (one page connection)
 
-The Desk outlives calls: a task can run while the window is closed, and its result is announced
-on the next call. A VoiceCall routes Prism's events to the page, the conversation, the Announcer
-and the tool rounds, and reconnects when Prism closes an idle conversation.
+The Desk outlives calls: a task can run while the page is closed, and its result is announced
+on the next call. A VoiceCall carries the page's audio, routes Prism's events to the
+conversation, the Announcer and the tool rounds, and reconnects when Prism closes an idle
+conversation.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from .page_audio import BrowserPlayback, MicSource
 from .prism_socket import Conversation, DelegatingSocket, connect_with_delegation
 from .spoken import spoken
 from .tasks import Origin, PermissionWaiting, Task, TaskBoard, TaskState
+from .view import Panel
 
 PRODUCTION_URL = "wss://prism.api.rime.ai/v1/realtime"
 MAX_CONNECT_FAILURES = 5
@@ -65,10 +67,6 @@ class CallSettings:
 
 class PluginLink(Protocol):
     def send(self, command: wire.Command) -> None: ...
-
-
-class Display(Protocol):
-    def show(self, message: dict[str, Any]) -> None: ...
 
 
 class Delivery(Enum):
@@ -98,7 +96,7 @@ class Desk:
         self.board = TaskBoard()
         self.conversation = Conversation()
         self.announcer = Announcer(settings.quiet_s, log)
-        self.page: Display | None = None
+        self.panel = Panel(plugin)
         self._requests: dict[str, VoiceRequest] = {}  # By task id.
         self._work: set[asyncio.Task[Any]] = set()
 
@@ -119,23 +117,17 @@ class Desk:
     def on_plugin_event(self, event: wire.PluginEvent) -> None:
         self.log("plugin", type(event).__name__, **_fields(event))
         if isinstance(event, wire.Typed):
-            task = self.board.typed(event.text)
+            self.board.typed(event.text)
             self.announcer.note(f'The user typed to Claude Code in the terminal: "{event.text}"')
-            self._show(task)
         elif isinstance(event, wire.TurnStarted):
             task = self.board.turn_started(event)
             if task is not None and task.state is TaskState.DROPPED:
                 self.plugin.send(wire.Abort(turn=event.turn))
-            elif task is not None:
-                self._show(task)
         elif isinstance(event, wire.TurnStep):
-            task = self.board.turn_step(event)
-            if task is not None:
-                self._show(task)
+            self.board.turn_step(event)
         elif isinstance(event, wire.TurnEnded):
             task = self.board.turn_ended(event)
             if task is not None:
-                self._show(task)
                 self._finished(task)
         elif isinstance(event, wire.Permission):
             self.board.permission_asked(event)
@@ -143,9 +135,11 @@ class Desk:
             change = self.board.session_state(event)
             if isinstance(change, PermissionWaiting):
                 self._permission_waiting(change)
-            if change is not None and self.page is not None:
-                self.page.show({"type": "permission", "waiting": isinstance(change,
-                                                                           PermissionWaiting)})
+        elif isinstance(event, wire.Mute):
+            self.panel.mute(event.muted)
+        elif isinstance(event, wire.Stop):
+            self.stop()
+        self.panel.work_from(self.board)
 
     def _finished(self, task: Task) -> None:
         if task.origin is Origin.TYPED:
@@ -204,7 +198,6 @@ class Desk:
         request = VoiceRequest(task, delivery)
         self._requests[task.id] = request
         self.plugin.send(wire.Submit(task=task.id, text=text))
-        self._show(task)
         return request
 
     def _deadline_passed(self, request: VoiceRequest) -> None:
@@ -290,13 +283,6 @@ class Desk:
         else:
             request.delivery = Delivery.SETTLED
 
-    # --- The page --------------------------------------------------------------------------
-    def _show(self, task: Task) -> None:
-        if self.page is not None:
-            self.page.show({"type": "task", "id": task.id, "origin": task.origin.value,
-                            "request": task.request, "state": task.state.value,
-                            "step": task.steps[-1] if task.steps else ""})
-
     def _spawn(self, work: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(work)
         self._work.add(task)
@@ -344,7 +330,9 @@ def _typed_result(task: Task) -> str:
 # --- One page's call ---------------------------------------------------------------------------
 
 
-class PageLink(Display, Protocol):
+class PageLink(Protocol):
+    def show(self, message: dict[str, Any]) -> None: ...
+
     async def read(self) -> bytes | dict[str, Any] | None:
         """The next mic chunk (bytes) or control message (dict); None once the page left."""
         ...
@@ -415,7 +403,7 @@ class VoiceCall:
         self.rime = rime
         self.log = log
         self.mic = MicSource()
-        self.playback = BrowserPlayback(page)
+        self.playback = BrowserPlayback(page, on_playing=desk.panel.playing)
         self._session: r.RealtimeSession | None = None
         self._rounds: ToolRounds | None = None
         self._greeting = Greeting.UNHEARD
@@ -423,8 +411,7 @@ class VoiceCall:
         self._side: set[asyncio.Task[Any]] = set()
 
     async def run(self) -> None:
-        self.desk.page = self.page
-        self.page.show({"type": "status", "state": "starting"})
+        self._state(wire.Voice.CONNECTING)
         prism = asyncio.create_task(self._prism_loop())
         reading = asyncio.create_task(self._read_page())
         try:
@@ -441,9 +428,7 @@ class VoiceCall:
             for task in self._side:
                 task.cancel()
             await asyncio.gather(reading, *self._side, return_exceptions=True)
-            if self.desk.page is self.page:
-                self.desk.page = None
-            self.desk.plugin.send(wire.Status(text="prism: call ended, /prism to talk again"))
+            self.desk.panel.page_left()
 
     async def _read_page(self) -> None:
         while True:
@@ -451,22 +436,16 @@ class VoiceCall:
             if message is None:
                 return
             if isinstance(message, bytes):
-                self.mic.push(message)
+                # Muted, Prism still hears time pass: silence keeps its turn detection going.
+                self.mic.push(bytes(len(message)) if self.desk.panel.muted else message)
                 continue
             kind = message.get("type")
             if kind == "can_play":
                 if self._greeting is Greeting.UNHEARD:
                     self._greeting = Greeting.DUE
                 self._greet_if_due()
-            elif kind == "end":
-                self.log("page", "end")
-                self.page.show({"type": "status", "state": "ended"})
-                return
             elif kind == "played":
                 self.playback.receipt(str(message.get("output")), message.get("played_ms"))
-            elif kind == "stop":
-                self.log("page", "stop")
-                self.page.show({"type": "note", "text": self.desk.stop()})
             else:
                 self.log("page", "unknown", kind=kind)
 
@@ -502,32 +481,34 @@ class VoiceCall:
                     self._rounds = ToolRounds(session, self.desk.on_tool_call, self.log)
                     self.desk.announcer.attach(session)
                     self.log("prism", "connected", session=session.info.session_id)
-                    self.page.show({"type": "status", "state": "ready"})
-                    self.desk.plugin.send(wire.Status(text="prism: listening"))
+                    self._state(wire.Voice.LISTENING)
                     self._greet_if_due()
                     await r.run_conversation(session, source=self.mic, playback=self.playback,
                                              on_event=self._on_event)
                     return
             except r.RealtimeIdleTimeout:
                 self.log("prism", "closed", reason="idle")
-                self.page.show({"type": "status", "state": "reconnecting"})
+                self._state(wire.Voice.CONNECTING)
             except RimeAuthenticationError as error:
                 self.log("prism", "auth.refused", error=str(error))
-                self.page.show({"type": "status", "state": "closed",
-                                "detail": "Prism refused the Rime API key."})
+                self._state(wire.Voice.CLOSED, "Prism refused the Rime API key.")
                 return
             except (RimeError, OSError) as error:
                 failures += 1
                 self.log("prism", "connection.failed", attempt=failures, error=repr(error))
                 if failures >= MAX_CONNECT_FAILURES:
-                    self.page.show({"type": "status", "state": "closed",
-                                    "detail": f"Prism connection failed: {error}"})
+                    self._state(wire.Voice.CLOSED, f"Prism connection failed: {error}")
                     return
-                self.page.show({"type": "status", "state": "reconnecting"})
+                self._state(wire.Voice.CONNECTING)
                 await asyncio.sleep(min(2.0**failures, 15.0))
             finally:
                 self.desk.announcer.detach()
                 self._session = None
+
+    def _state(self, voice: wire.Voice, notice: str = "") -> None:
+        """The call's state, on the page and in Claude Code's band."""
+        self.page.show({"type": "status", "state": voice.value, "detail": notice})
+        self.desk.panel.call(voice, notice)
 
     def _on_delegation(self, socket: DelegatingSocket, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -542,34 +523,19 @@ class VoiceCall:
         p = event.payload
         announcer = self.desk.announcer
         conversation = self.desk.conversation
-        if isinstance(p, r.AudioDelta):
-            return
-        if isinstance(p, r.TranscriptDelta):
-            self.page.show({"type": "transcript", "role": "user", "item": p.item_id,
-                            "delta": p.delta, "final": False})
-        elif isinstance(p, r.TextDelta):
-            self.page.show({"type": "transcript", "role": "assistant",
-                            "item": p.output.item_id, "delta": p.delta, "final": False})
-        elif isinstance(p, r.SpeechStarted):
+        if isinstance(p, r.SpeechStarted):
             announcer.user_started(p.item_id)
             conversation.user_started(p.item_id)
-            self.page.show({"type": "speech.started"})
         elif isinstance(p, r.TranscriptFinal):
             announcer.user_finished(p.item_id)
             conversation.user_transcribed(p.item_id, p.text)
             self.log("prism", "user.transcript", item=p.item_id, text=p.text)
-            self.page.show({"type": "transcript", "role": "user", "item": p.item_id,
-                            "text": p.text, "final": True})
         elif isinstance(p, r.TranscriptFailed):
             announcer.user_finished(p.item_id)
             conversation.user_transcribed(p.item_id, None)
-            self.page.show({"type": "transcript", "role": "user", "item": p.item_id,
-                            "text": "(not understood)", "final": True})
         elif isinstance(p, r.TextDone):
             conversation.add("agent", p.text)
             self.log("prism", "assistant.text", text=p.text)
-            self.page.show({"type": "transcript", "role": "assistant",
-                            "item": p.output.item_id, "text": p.text, "final": True})
         elif isinstance(p, r.ResponseStarted):
             announcer.reply_started(p.response.response_id)
             self.log("prism", "response.started", response=p.response.response_id, cause=p.cause)
@@ -584,7 +550,6 @@ class VoiceCall:
                 self._rounds.on_call(p)
         elif isinstance(p, r.FaultEvent):
             self.log("prism", "error", code=p.error.code, message=p.error.message)
-            self.page.show({"type": "note", "text": f"Prism: {p.error.code}: {p.error.message}"})
 
     def _spawn(self, work: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(work)

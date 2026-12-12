@@ -1,6 +1,8 @@
 import type { ChildOpenArgs, ChildPiece, On, PromptSubmitInput } from 'claude-code'
 import { expect, mock, test, type Engine, type MockClock } from 'claude-code/testing'
 
+import type { PrismVoiceBand } from '../types'
+
 // Nothing sits beneath the plugin: the hooks here stand for the engine and for the bridge
 // child. A call on `$` is answered `{ value }`; an event by its own result.
 
@@ -54,15 +56,11 @@ function fakeBridge(on: On) {
   }
 }
 
-/** The engine pieces every test needs: the session, the command, and a quiet status line. */
+/** The engine pieces every test needs: the session, the command, and the transcript. */
 function engine(on: On) {
-  const shown = { status: [] as (string | undefined)[], transcript: [] as string[] }
+  const shown = { transcript: [] as string[] }
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: { command: 'prism' } }))
-  on('ui.status', (_, e) => {
-    shown.status.push(e.text)
-    return { value: undefined }
-  })
   on('ui.log', (_, e) => {
     if (e.to !== 'debug') shown.transcript.push(e.text)
     return { value: undefined }
@@ -88,8 +86,30 @@ async function startVoice($: Engine, clock: MockClock) {
 }
 
 const KEY = 'rk-test-0123456789'
+const PAGE = 'http://localhost:8790/t0ken/'
 
-test('/prism starts the bridge with the key in its environment, not its argv', { options: { rime_api_key: KEY, delegation: 'tool' } }, async ($, on) => {
+/** A view line from the bridge: the band's whole state. */
+function view(fields: Partial<PrismVoiceBand>): Line {
+  return { type: 'view', voice: 'listening', muted: false, work: 'idle', task: '', page: PAGE,
+           reach: 'window', notice: '', ...fields }
+}
+
+const SURFACES = ['terminal', 'vscode', 'desktop'] as const
+const BAND = {
+  plugin: 'prism-voice',
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 10,
+    bodyColumns: 100,
+    scroll: { offset: 0, bodyRows: 10 },
+    view: {},
+  },
+} as const
+
+test('/prism starts the bridge with the key in its environment, not its argv', { options: { rime_api_key: KEY, delegation: 'tool', port: 9001 } }, async ($, on) => {
   engine(on)
   const clock = mock.clock(on)
   const bridge = fakeBridge(on)
@@ -102,7 +122,8 @@ test('/prism starts the bridge with the key in its environment, not its argv', {
   expect(open.argv.join(' ')).not.toContain(KEY)
   expect(open.env?.RIME_API_KEY).toBe(KEY)
   expect(open.env?.PRISM_VOICE_DELEGATION).toBe('tool')
-  expect(open.env?.PRISM_VOICE_LOG_DIR).toBe('/data/prism-voice/logs')
+  expect(open.env?.PRISM_VOICE_PORT).toBe('9001')
+  expect(open.env?.PRISM_VOICE_DATA_DIR).toBe('/data/prism-voice')
 })
 
 test('a submit line becomes the user\'s prompt, and its turn is named for the task', async ($, on) => {
@@ -228,22 +249,25 @@ test('/prism off closes the bridge at once: nothing is sent after, and /prism st
   expect(bridge.opened.length).toBe(2)
 })
 
-test('a bridge that exits on its own leaves its last word in the transcript, and /prism starts again', async ($, on) => {
+test('a bridge that exits on its own says why, in the band and the transcript, and /prism starts again', async ($, on) => {
   const shown = engine(on)
   const clock = mock.clock(on)
   const bridge = fakeBridge(on)
   await startVoice($, clock)
 
-  bridge.say({ type: 'status', text: 'prism: no Rime API key. Set it with /config.' })
-  await clock.settle()
-  expect(shown.status.at(-1)).toBe('prism: no Rime API key. Set it with /config.')
+  bridge.say(view({ voice: 'closed', page: '', notice: 'No Rime API key. Set it with /config.' }))
   bridge.exit(2)
   await clock.settle()
+
+  expect(shown.transcript).toContain('prism-voice: No Rime API key. Set it with /config.')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const line = await ui.find({ type: 'Text', text: /stopped/ })
+    expect(line?.text).toBe('Prism voice stopped: No Rime API key. Set it with /config. /prism to start it again.')
+    await ui.unmount()
+  }
   await prism($)
   await clock.settle()
-
-  expect(shown.transcript).toContain('prism: no Rime API key. Set it with /config.')
-  expect(shown.status).toContain('prism: voice stopped; /prism to start it again')
   expect(bridge.opened.length).toBe(2)
 })
 
@@ -317,4 +341,125 @@ test('a permission a hook already decided, or a subagent\'s, is not announced', 
   await clock.settle()
 
   expect(bridge.of('permission')).toEqual([])
+})
+
+
+// --- The band above the prompt -----------------------------------------------------------------
+
+test('the band shows the call and the work, with Mute and Stop, on terminal, VS Code and desktop', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  bridge.say(view({ voice: 'listening', work: 'working', task: 'fix the failing test' }))
+  await clock.settle()
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect((await ui.find({ type: 'Text', text: /^Prism: / }))?.text).toBe('Prism: listening')
+    expect((await ui.find({ type: 'Text', text: /^Claude Code: / }))?.text).toBe('Claude Code: working on “fix the failing test”')
+    expect((await ui.find({ type: 'Button', key: 'mute' }))?.text).toBe('Mute')
+    await ui.press({ key: 'mute' })
+    await ui.press({ key: 'stop' })
+    await ui.unmount()
+  }
+  expect(bridge.of('mute')).toEqual(SURFACES.map(() => ({ type: 'mute', muted: true })))
+  expect(bridge.of('stop')).toEqual(SURFACES.map(() => ({ type: 'stop' })))
+})
+
+test('muted, the band says so and its button unmutes', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  bridge.say(view({ voice: 'speaking', muted: true }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^Prism: / }))?.text).toBe('Prism: speaking (mic muted)')
+  expect((await ui.find({ type: 'Button', key: 'mute' }))?.text).toBe('Unmute')
+  // Nothing for Claude Code to stop: no Stop button.
+  expect(await ui.find({ type: 'Button', key: 'stop' })).toBeUndefined()
+  await ui.press({ key: 'mute' })
+  expect(bridge.of('mute')).toEqual([{ type: 'mute', muted: false }])
+  await ui.unmount()
+})
+
+test('a permission prompt shows as waiting for your OK in the terminal', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  bridge.say(view({ work: 'confirm', task: 'clean the build' }))
+  await clock.settle()
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect((await ui.find({ type: 'Text', text: /^Claude Code: / }))?.text).toBe('Claude Code: waiting for your OK in the terminal')
+    expect(await ui.find({ type: 'Button', key: 'stop' })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('before the page is open, the band gives its link; on another machine, how to forward the port', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+
+  bridge.say(view({ voice: 'waiting for page', reach: 'link' }))
+  await clock.settle()
+  const local = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await local.find({ type: 'Link' }))?.text).toBe(PAGE)
+  expect(await local.find({ type: 'Button', key: 'mute' })).toBeUndefined()
+  await local.unmount()
+
+  bridge.say(view({ voice: 'waiting for page', reach: 'remote' }))
+  await clock.settle()
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect((await ui.find({ type: 'Link' }))?.text).toBe(PAGE)
+    expect((await ui.find({ type: 'Text', text: /forward/ }))?.text).toBe(
+      'on your computer. VS Code forwards the port; over SSH: ssh -L 8790:localhost:8790 <this host>')
+    await ui.unmount()
+  }
+})
+
+test('with voice off, the band draws nothing of its own', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Prism/ })).toBeUndefined()
+  await ui.unmount()
+
+  await prism($)
+  bridge.say(view({}))
+  await clock.settle()
+  await prism($, 'off')
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Prism/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('after a reload, a band the old copy stored is not shown: its bridge is gone', async ($, on) => {
+  engine(on)
+  const stored = view({ voice: 'listening', work: 'working', task: 'old work' })
+  const { type: _, ...value } = stored
+  // What the copy before the reload wrote stays in $.state through it.
+  let band: unknown = { shape: 'band-1', value }
+  let version = 1
+  on('state.get', () => ({ value: { value: band, version } }))
+  on('state.set', (_, e) => {
+    band = e.value
+    version += 1
+    return { value: { version } }
+  })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Prism/ })).toBeUndefined()
+  await ui.unmount()
 })

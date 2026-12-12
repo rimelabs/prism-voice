@@ -30,6 +30,13 @@
       "title": "Voice",
       "description": "A Prism voice; empty for Prism's default.",
       "default": ""
+    },
+    "port": {
+      "type": "number",
+      "title": "Port",
+      "description": "The voice page's port on 127.0.0.1. Forward this port to open the page from another computer.",
+      "default": 8790
     }
-  }
+  },
+  "types": "./types/index.d.ts"
 }

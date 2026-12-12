@@ -44,7 +44,7 @@ async def running_call(monkeypatch, tmp_path, **overrides):
         runner = asyncio.create_task(call.run())
         try:
             await prism.next_sent("session.update")
-            await page.wait_for(lambda m: m.get("type") == "status" and m.get("state") == "ready")
+            await page.wait_for(lambda m: m.get("type") == "status" and m.get("state") == "listening")
             yield Call(prism, page, plugin, desk)
         finally:
             page.close()

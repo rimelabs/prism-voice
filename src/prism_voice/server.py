@@ -1,11 +1,15 @@
-"""The voice window's server, on 127.0.0.1 behind a random token.
+"""The voice page's server, on 127.0.0.1 behind a random token.
 
     GET /<token>/            the page
     GET /<token>/<file>      its script, style and mic worklet
     GET /<token>/ws          the call: mic PCM16 frames up (binary), JSON both ways
 
-One window at a time: a second one is told a call is open and closed. The socket refuses an
-Origin other than the page's own, so another site's tab can't drive Claude Code through it.
+One page at a time: a second one is told a call is open and closed.
+
+Only requests to a loopback name are served (Host localhost, 127.0.0.1 or [::1], any port, so a
+port forwarded by VS Code or ssh -L works): a site that rebinds its DNS name to 127.0.0.1 still
+sends its own name and is refused. A request with an Origin must come from the page itself, and
+the socket requires one, so another site's tab can't drive Claude Code through it.
 """
 
 from __future__ import annotations
@@ -25,6 +29,24 @@ from .call import CallSettings, Desk, VoiceCall
 WEB = Path(__file__).parent / "web"
 FILES = {"app.js": "text/javascript", "app.css": "text/css", "mic-worklet.js": "text/javascript"}
 SEND_QUEUE = 2000  # Messages for the page; past it the page is too slow and is dropped.
+LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]"}
+
+
+def _host_name(host: str) -> str:
+    """The name in a Host header, without the port."""
+    if host.startswith("["):
+        return host[: host.find("]") + 1]
+    return host.split(":", 1)[0]
+
+
+@web.middleware
+async def loopback_only(request: web.Request, handler):
+    if _host_name(request.host) not in LOOPBACK_NAMES:
+        raise web.HTTPForbidden(text="This server answers only to localhost.")
+    origin = request.headers.get("Origin")
+    if origin is not None and origin != f"http://{request.host}":
+        raise web.HTTPForbidden(text="This server serves only its own page.")
+    return await handler(request)
 
 
 class WebPage:
@@ -76,7 +98,7 @@ class Bridge:
         self._rime: Rime | None = None
 
     def app(self) -> web.Application:
-        app = web.Application()
+        app = web.Application(middlewares=[loopback_only])
         app.router.add_get(f"/{self.token}/", self._page)
         app.router.add_get(f"/{self.token}/ws", self._socket)
         app.router.add_get(f"/{self.token}/{{name}}", self._file)
@@ -93,7 +115,7 @@ class Bridge:
                                                      "Cache-Control": "no-store"})
 
     async def _socket(self, request: web.Request) -> web.StreamResponse:
-        if request.headers.get("Origin") != f"http://{request.host}":
+        if "Origin" not in request.headers:
             raise web.HTTPForbidden(text="This socket serves only its own page.")
         ws = web.WebSocketResponse(max_msg_size=1 << 20)
         await ws.prepare(request)

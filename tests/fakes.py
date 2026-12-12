@@ -8,6 +8,7 @@ commands the bridge writes for the plugin. FakePrism and FakePage are copied fro
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import json
 from typing import Any
@@ -27,6 +28,7 @@ class FakePrism:
         self._changed = asyncio.Event()
         self.settings: dict[str, Any] | None = None
         self.audio_bytes = 0
+        self.audio = bytearray()  # The mic audio Prism heard, decoded.
         self.closed = False
         self._ids = itertools.count(1)
         self.delegations: set[str] = set()
@@ -65,6 +67,16 @@ class FakePrism:
                   output_index=0, content_index=0, text=text)
         self.end_response(response_id)
 
+    def agent_spoke(self, response_id: str, audio_ms: int = 200) -> None:
+        """A reply with audio: the page is sent audio to play, then the reply ends."""
+        self.emit("response.created", response={"id": response_id, "metadata": {}})
+        pcm = bytes(24 * 2 * audio_ms)  # 24 kHz PCM16 silence.
+        self.emit("response.audio.delta", response_id=response_id, item_id=f"item_{response_id}",
+                  output_index=0, content_index=0, delta=base64.b64encode(pcm).decode())
+        self.emit("response.audio.done", response_id=response_id, item_id=f"item_{response_id}",
+                  output_index=0, content_index=0)
+        self.end_response(response_id)
+
     def delegate(self, response_id: str, delegation_id: str) -> None:
         """A reply that calls call_expert: Prism announces the delegation, then ends the reply."""
         self.delegations.add(delegation_id)
@@ -92,6 +104,8 @@ class FakePrism:
         kind = event["type"]
         if kind == "input_audio_buffer.append":
             self.audio_bytes += len(event["audio"])
+            self.audio.extend(base64.b64decode(event["audio"]))
+            self._changed.set()
             return
         self.sent.append(event)
         self._changed.set()
