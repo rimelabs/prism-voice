@@ -14,9 +14,10 @@ the synthesized speech and the transcripts. Neither key is printed or written an
 from another machine) with Chromium's own fake microphone playing --mic-wav, and records what
 the page plays. That checks a forwarded page gets the mic and plays sound.
 
-Seven scenarios (--scenarios picks some, in the order given): a quick question, a coding task,
+Eight scenarios (--scenarios picks some, in the order given): a quick question, a coding task,
 a typed message Prism is then asked about, a progress question mid-task, a stop, a permission
-prompt, and a follow-up that leans on the coding task ("do the same for divide"). Each writes
+prompt, a follow-up that leans on the coding task ("do the same for divide"), and a task
+stopped with the band's Stop button before its first reply, then a new task. Each writes
 its reply audio and transcript under --out; summary.json has them all, and prompts.json has
 every prompt Claude Code received, from its own transcript.
 """
@@ -273,6 +274,33 @@ class Run:
                 print(f"(answered a permission prompt Yes; {self.oks} so far)")
                 await asyncio.sleep(2.0)
 
+    async def press_band_stop(self) -> list[str]:
+        """Presses the band's Stop from the keyboard: ctrl+x tab focuses the band, Enter presses
+        the focused button. With a call live, Mute comes first: a Mute pressed by mistake is
+        pressed again, and the focus moves on. Returns the buttons the bridge heard pressed."""
+        pressed = []
+        log = self.log
+
+        def count() -> tuple[int, int]:
+            return log.count("plugin", "Stop"), log.count("plugin", "Mute")
+
+        self.terminal.send("\x18\t")
+        await asyncio.sleep(1.0)
+        for move in ("", "\t", "\x1b[C"):  # Stay, Tab, Right arrow.
+            stops, mutes = count()
+            self.terminal.send(move + "\r")
+            await asyncio.sleep(1.0)
+            if count()[0] > stops:
+                pressed.append("Stop")
+                break
+            if count()[1] > mutes:
+                pressed.append("Mute")
+                self.terminal.send("\r")  # Unmute.
+                await asyncio.sleep(1.0)
+                pressed.append("Mute")
+        self.terminal.send("\x1b")  # The keys go back to the prompt.
+        return pressed
+
     async def say(self, text: str) -> int:
         """Speaks into the page's mic; the downlink position when the speech started."""
         audio = await self.rime.tts.synthesize_to_buffer(text, audio_format=AudioFormat.WAV,
@@ -409,7 +437,8 @@ def prompts_received(config: Path) -> list[str]:
             if entry.get("type") != "user" or entry.get("isMeta"):
                 continue
             if isinstance(content, list):  # Tool results come back as user entries too.
-                content = "".join(b.get("text", "") for b in content if b.get("type") == "text")
+                content = "\n\n".join(b.get("text", "") for b in content
+                                        if b.get("type") == "text")
             if content:
                 prompts.append(content)
     return prompts
@@ -486,6 +515,29 @@ async def follow_up(run: Run, project: Path) -> None:
     run.record("7-follow-up", heard=heard, divide_in_calc="def divide" in calc,
                test_divide="def test_divide" in (project / "test_calc.py").read_text(),
                pytest=tests.strip().splitlines()[-1:])
+
+
+async def band_stop(run: Run, project: Path) -> None:
+    """Stopped with the band's button before its first reply, then a new task: the stopped one
+    must stay undone, though Claude Code reads the stopped prompt with the next one."""
+    ended = turns_ended(run)
+    start = await run.say("Write a changelog for this calculator in a file called CHANGELOG.md, "
+                          "describing every function in detail.")
+    await run.terminal.wait_for("Claude Code: working on", 60)
+    pressed = await run.press_band_stop()
+    heard = await run.reply("8-band-stop", start, until=lambda: turns_ended(run) > ended,
+                            cap_s=60)
+    run.screen("8-band-stop")
+    ended = turns_ended(run)
+    start = await run.say("Add a power function to the calculator, with a test for it, and run "
+                          "the tests.")
+    result = await run.reply("8-next-task", start, until=lambda: turns_ended(run) > ended,
+                             cap_s=300)
+    log_out = await output("git", "log", "--oneline", "-3", cwd=project)
+    run.record("8-band-stop", pressed=pressed, heard=heard, next_task=result,
+               changelog_written=(project / "CHANGELOG.md").exists(),
+               power_in_calc="def power" in (project / "calc.py").read_text(),
+               git_log=log_out.strip().splitlines())
 
 
 async def typed_message(run: Run, project: Path) -> None:
@@ -565,7 +617,7 @@ async def permission_prompt(run: Run, project: Path) -> None:
 
 
 SCENARIOS = {"1": quick_question, "2": coding_task, "3": typed_message, "4": progress_question,
-             "5": stop, "6": permission_prompt, "7": follow_up}
+             "5": stop, "6": permission_prompt, "7": follow_up, "8": band_stop}
 
 
 # --- Entry points -------------------------------------------------------------------------------
