@@ -16,6 +16,7 @@ type SessionEvent =
   | { type: 'turn.started'; turn: string; task: string | null; text: string }
   | { type: 'turn.step'; turn: string; text: string; tools: { name: string; target: string }[] }
   | { type: 'turn.ended'; turn: string; answer: string; reason: string }
+  | { type: 'suggested'; text: string }
   | { type: 'permission'; tool: string; target: string }
   | { type: 'state'; status: string; waiting_for: string | null }
   | { type: 'open' }
@@ -116,6 +117,15 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       await send($, { type: 'turn.ended', turn: e.turnId, answer: e.answer, reason: e.reason })
+    }
+    return next(e)
+  })
+
+  // Claude Code's own guess at the person's next prompt, after a turn. Prism may offer it by
+  // voice; the prompt box still shows it as before.
+  on('prompt.suggest', async ($, e, next) => {
+    if (e.origin.kind === 'suggestion' && e.text.trim() !== '') {
+      await send($, { type: 'suggested', text: e.text })
     }
     return next(e)
   })

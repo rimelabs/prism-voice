@@ -28,6 +28,10 @@ def _always() -> bool:
     return True
 
 
+def _nothing() -> None:
+    pass
+
+
 @dataclass(frozen=True)
 class Announcement:
     note: str
@@ -35,6 +39,8 @@ class Announcement:
     # Asked just before Prism says it: whether it is still true. A permission prompt answered
     # in the terminal, or a task stopped, while Prism was busy is no longer news.
     still_due: Callable[[], bool] = _always
+    # Called once the note is in Prism's conversation, just before Prism is asked to say it.
+    on_noted: Callable[[], None] = _nothing
 
 
 class Announcer:
@@ -98,8 +104,9 @@ class Announcer:
         work.add_done_callback(self._work.discard)
 
     def announce(self, note: str, instruction: str,
-                 still_due: Callable[[], bool] = _always) -> None:
-        self._pending.append(Announcement(note, instruction, still_due))
+                 still_due: Callable[[], bool] = _always,
+                 on_noted: Callable[[], None] = _nothing) -> None:
+        self._pending.append(Announcement(note, instruction, still_due, on_noted))
         self._log("announcer", "queued", note=note)
 
     async def _send_note(self, session: r.RealtimeSession, text: str) -> None:
@@ -126,6 +133,7 @@ class Announcer:
                     async with self._send_lock:
                         await session.create_item(
                             r.HistoryMessage(role="system", text=announcement.note))
+                        announcement.on_noted()
                         reply = await session.request_reply(instruction=announcement.instruction)
                     self._log("announcer", "announced", note=announcement.note,
                               response=reply.response_id)

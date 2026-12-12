@@ -85,7 +85,8 @@ def rime_key_for(settings: CallSettings) -> str | None:
 
 
 async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> int:
-    """Serves the voice page until stdin closes; the exit status."""
+    """Serves the voice page until stdin closes or the user ends the call by voice; the exit
+    status. An exit the plugin didn't ask for leaves the band saying voice stopped, and why."""
     log = EventLog(settings.log_dir, "bridge")
     desk = Desk(settings, plugin, log)
     bridge = Bridge(settings, desk, rime_key=rime_key, log=log, token=secrets.token_urlsafe(16))
@@ -110,9 +111,14 @@ async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> 
     log("bridge", "ready", port=port, prism=settings.prism_url,
         delegation=settings.delegation.value, log=str(log.path))
     show_page(url, desk.panel)
+    events = asyncio.create_task(read_events(desk, url, log))
+    ended = asyncio.create_task(desk.ended.wait())
     try:
-        await read_events(desk, url, log)
+        await asyncio.wait({events, ended}, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        for task in (events, ended):
+            task.cancel()
+        await asyncio.gather(events, ended, return_exceptions=True)
         await bridge.close()
         await desk.close()
         await runner.cleanup()

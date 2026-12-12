@@ -177,6 +177,45 @@ test('a typed prompt reaches the bridge as typed, before the engine takes it', a
   expect(typedBefore[0]).toBe(1)
 })
 
+test('Claude Code\'s suggested next prompt reaches the bridge, and the prompt box still shows it', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const shown: string[] = []
+  on('prompt.suggest', (_, e) => {
+    shown.push(e.text)
+    return { isShown: true }
+  })
+  await startVoice($, clock)
+
+  await $.prompt.suggest({ text: 'run the tests', origin: { kind: 'suggestion' } })
+  await $.prompt.suggest({ text: 'try /easel', origin: { kind: 'plugin', name: 'easel' } })
+  await clock.settle()
+
+  // Another plugin's proposal is not Claude Code's guess at the person's next prompt.
+  expect(bridge.of('suggested')).toEqual([{ type: 'suggested', text: 'run the tests' }])
+  expect(shown).toEqual(['run the tests', 'try /easel'])
+})
+
+test('a call ended by voice leaves the band saying so, and how to start again', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+
+  bridge.say(view({ voice: 'closed', notice: 'You ended the call.' }))
+  bridge.exit(0)
+  await clock.settle()
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const line = await ui.find({ type: 'Text', text: /stopped/ })
+    expect(line?.text).toBe('Prism voice stopped: You ended the call. /prism to start it again.')
+    expect(await ui.find({ type: 'Button' })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
 test('only main-loop turns reach the bridge', async ($, on) => {
   engine(on)
   const clock = mock.clock(on)

@@ -12,6 +12,36 @@ QUIET = r.PrismFiller(type="none")
 # Said when a reply hands a request to Claude Code before saying anything.
 HANDOFF_LINE = "Claude Code is on it."
 
+# What Claude Code can do, in the words Prism is told. Prism is trained as a voice assistant
+# that can't browse or run anything, so without this it declines "can you search the web…".
+CLAUDE_CODE_CAN = ("read, write and run code, work with files, git and shell commands, search "
+                   "the web and read web pages")
+
+# Prism's voices the set_voice tool offers by name: the featured English Coda voices, and
+# aurora and brando. Any other Coda voice but marielle works too; Prism refuses a name it
+# doesn't have with invalid_voice. The default is the deployment's (astra, or aurora).
+VOICES = {
+    "astra": "bright, lively, female",
+    "aurora": "female",
+    "brando": "male",
+    "bancroft": "composed, older, male",
+    "beatty": "easygoing, casual, male",
+    "clementine": "warm, lively, female",
+    "cupola": "confident, energetic, male",
+    "eyre": "warm, calm, female",
+    "godfrey": "easygoing, lively, male",
+    "hesse": "relaxed, female",
+    "lawton": "warm, calm, older, male",
+    "lintel": "warm, polished, female",
+    "luna": "bright, energetic, female",
+    "lyra": "warm, bright, female",
+    "marlu": "low, unhurried, Australian, male",
+    "masonry": "confident, low, Southern, male",
+    "parapet": "fast, lively, Southern, male",
+    "vespera": "friendly, bright, female",
+}
+SPEEDS = (0.85, 1.3)  # Prism's range; 1 is the voice's own speed.
+
 
 class DelegationMode(Enum):
     """How a request reaches Claude Code. CLIENT is Prism's client delegation (call_expert);
@@ -34,17 +64,43 @@ def prism_tools(mode: DelegationMode) -> list[r.ToolDefinition]:
         r.ToolDefinition(
             name="stop_claude_code",
             description="Stop what Claude Code is doing and drop the voice requests waiting "
-            "behind it. Use it when the user says stop, cancel or never mind.",
+            "behind it. Use it when the user says stop, cancel or never mind about the work.",
             parameters=NO_ARGS,
+            prism_filler=QUIET,
+        ),
+        r.ToolDefinition(
+            name="end_call",
+            description="End this voice call, when the user wants to stop talking: \"OK, "
+            "let's stop here\", \"that's all for now\", \"bye\". Claude Code's work goes on in "
+            "the terminal. Not for stopping Claude Code's work: that is stop_claude_code.",
+            parameters=NO_ARGS,
+            prism_filler=QUIET,
+        ),
+        r.ToolDefinition(
+            name="set_voice",
+            description="Change your voice or how fast you talk, from your next sentence on. "
+            "For a different voice, choose one below yourself and call this at once; don't ask "
+            "which. There are more voices than these: a voice the user names goes in as it is, "
+            "and the result says if it exists. Voices: "
+            + "; ".join(f"{name} ({about})" for name, about in VOICES.items())
+            + ". Speed: 1 is normal, from 0.85 (slower) to 1.3 (faster); \"a bit faster\" is "
+            "about 0.1 more than now. Leave out what stays.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "voice": {"type": "string", "description": "A voice name."},
+                    "speed": {"type": "number", "description": "From 0.85 to 1.3."},
+                },
+            },
             prism_filler=QUIET,
         ),
     ]
     if mode is DelegationMode.TOOL:
         tools.insert(0, r.ToolDefinition(
             name="call_claude_code",
-            description="Hand a coding request to Claude Code, which works in the user's "
-            "terminal. It answers at once that the work started; the result is told to you "
-            "later.",
+            description=f"Hand a request to Claude Code, which can {CLAUDE_CODE_CAN} on the "
+            "user's computer. It answers at once that the work started; the result is told to "
+            "you later.",
             parameters={
                 "type": "object",
                 "properties": {"request": {
@@ -71,12 +127,16 @@ def prism_instructions(mode: DelegationMode) -> str:
     hand_off = ("call call_expert with expert-1" if mode is DelegationMode.CLIENT
                 else "call call_claude_code with the request in the user's words")
     return (
-        "You are the voice of Claude Code, a coding agent that runs in the user's terminal and "
-        "does all the work. You talk; it works. You can't read, run or change code yourself.\n\n"
+        "You are the voice of Claude Code, an agent that runs in the user's terminal and does "
+        f"all the work. You talk; it works. Claude Code can {CLAUDE_CODE_CAN}. You can't do "
+        "any of that yourself, but you can always ask Claude Code.\n\n"
         "How to work:\n"
-        f"- For every request to look at, change, run or explain code or files, {hand_off}, "
-        "even when it seems easy. Never answer such requests yourself, and never make up what "
-        "Claude Code found.\n"
+        f"- For every request Claude Code can do, {hand_off}, even when it seems easy: code, "
+        "files, commands, and anything to look up or search for on the web, such as news or "
+        "the latest version of something. Never answer such requests yourself, and never make "
+        "up what Claude Code found.\n"
+        "- \"Can you…?\" about something Claude Code can do is a request: say yes and hand it "
+        "over. Never say you can't do something Claude Code can do.\n"
         "- If a request is too vague to act on, ask one short question first.\n"
         f"- When you hand a request over, say one short line such as: {HANDOFF_LINE} Never say "
         "it is done or what it found until the result comes back.\n"
@@ -84,6 +144,13 @@ def prism_instructions(mode: DelegationMode) -> str:
         "hand that question to Claude Code.\n"
         "- If the user says stop, cancel or never mind about the work, call stop_claude_code "
         "right away, without saying anything first; then say what it tells you.\n"
+        "- If the user wants to end the call, such as \"OK, let's stop here\", \"that's all "
+        "for now\" or \"bye\", call end_call, without saying anything first. Ending the call "
+        "doesn't stop Claude Code's work.\n"
+        "- If the user asks for another voice, or to talk faster or slower, call set_voice "
+        "right away. A voice they name goes in exactly as they said it, even one not in the "
+        "list. For \"a different voice\" with no name, don't ask which: call set_voice with "
+        "one you choose, such as lyra or brando. Never read the list of voices aloud.\n"
         "- A result that starts with Partial: is not the end. Say what it says; the rest "
         "comes later.\n"
         "- Claude Code may wait for the user's OK in the terminal. You can't approve it; tell "

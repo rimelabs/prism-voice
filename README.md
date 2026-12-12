@@ -24,6 +24,8 @@ today.
 ## Use
 
 Type `/prism`. A small window opens: that is the mic and the speaker. Say what you want done.
+Anything Claude Code can do goes to it, a web search included: "Can you look up…?" is a
+request.
 
 The call's state and its controls are above Claude Code's prompt:
 
@@ -35,8 +37,14 @@ Claude Code: working on "add a test for the date parser"
 - **Mute / Unmute** turns your mic off and on for Prism.
 - **Stop** stops what Claude Code is doing. Saying "stop" does the same.
 - "How's it going?" gets a short progress report.
+- After a result, Prism may offer the next step Claude Code suggests ("Want me to run the
+  tests?"). Say yes and it goes to Claude Code. If your prompt box never shows a grey
+  suggestion, start `claude` with `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=1`.
 - A permission prompt shows as "waiting for your OK in the terminal". Prism says so; you answer
   it in the terminal.
+- "Use a different voice", "talk a bit faster" or a voice's name changes how Prism sounds.
+- "OK, let's stop here" or "bye" ends the call; Claude Code's work goes on. While Claude Code
+  works, Prism asks first. `/prism` starts again.
 - `/prism off` ends voice. `/prism` while it runs opens the window again.
 
 Use headphones: the browser's echo cancellation is all there is.

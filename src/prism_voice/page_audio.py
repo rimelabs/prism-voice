@@ -120,6 +120,10 @@ class BrowserPlayback:
         self._on_playing = on_playing
         self._outputs: dict[str, BrowserOutput] = {}
 
+    @property
+    def playing(self) -> bool:
+        return bool(self._outputs)
+
     def open(self, output: r.OutputRef) -> BrowserOutput:
         output_id = f"{output.response.response_id}:{output.item_id}"
         if not self._outputs:

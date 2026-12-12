@@ -14,10 +14,12 @@ the synthesized speech and the transcripts. Neither key is printed or written an
 from another machine) with Chromium's own fake microphone playing --mic-wav, and records what
 the page plays. That checks a forwarded page gets the mic and plays sound.
 
-Eight scenarios (--scenarios picks some, in the order given): a quick question, a coding task,
-a typed message Prism is then asked about, a progress question mid-task, a stop, a permission
-prompt, a follow-up that leans on the coding task ("do the same for divide"), and a task
-stopped with the band's Stop button before its first reply, then a new task. Each writes
+Twelve scenarios (--scenarios picks some, in the order given): a quick question, a coding
+task, a typed message Prism is then asked about, a progress question mid-task, a stop, a
+permission prompt, a follow-up that leans on the coding task ("do the same for divide"), a task
+stopped with the band's Stop button before its first reply, then a new task (1 to 8); "can you
+search the web" (9), Claude Code's suggested next prompt offered and taken (a), another voice
+(b), and ending the call by voice (c, which ends the run's voice, so it goes last). Each writes
 its reply audio and transcript under --out; summary.json has them all, and prompts.json has
 every prompt Claude Code received, from its own transcript.
 """
@@ -616,8 +618,59 @@ async def permission_prompt(run: Run, project: Path) -> None:
                git_log=log_out.strip().splitlines())
 
 
+async def web_search(run: Run, project: Path) -> None:
+    """A "can you" question about something Claude Code can do: it goes to Claude Code."""
+    ended = turns_ended(run)
+    start = await run.say("Can you search the web for what's new in Python 3.14?")
+    heard = await run.reply("9-web-search", start, until=lambda: turns_ended(run) > ended,
+                            cap_s=240)
+    run.record("9-web-search", heard=heard, delegated=turns_ended(run) > ended)
+
+
+async def suggestion(run: Run, project: Path) -> None:
+    """After a voice result, Prism offers Claude Code's suggested next prompt; a yes sends it."""
+    ended = turns_ended(run)
+    suggested = run.log.count("plugin", "Suggested")
+    start = await run.say("Add a modulo function to the calculator, with a test for it.")
+    result = await run.reply("10-result", start, until=lambda: turns_ended(run) > ended,
+                             cap_s=300)
+    deadline = time.monotonic() + 30
+    while run.log.count("plugin", "Suggested") == suggested and time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+    offer = await run.reply("10-offer", run.downlink.now, quiet_s=3.0, cap_s=20)
+    offers = [r for r in run.log.records()
+              if r["event"] == "announced" and "suggests" in r.get("note", "")]
+    yes = ""
+    if offers:
+        ended = turns_ended(run)
+        start = await run.say("Yes, please.")
+        yes = await run.reply("10-yes", start, until=lambda: turns_ended(run) > ended, cap_s=240)
+    run.record("10-suggestion", result=result,
+               suggestions=[r["text"] for r in run.log.records() if r["event"] == "Suggested"],
+               offered=[r["note"] for r in offers], heard_offer=offer, after_yes=yes)
+
+
+async def change_voice(run: Run, project: Path) -> None:
+    """Asked for another voice: Prism changes it and says a line in it."""
+    changes = run.log.count("prism", "voice.changed")
+    start = await run.say("Can you use a different voice?")
+    heard = await run.reply("11-voice", start, quiet_s=2.5, cap_s=40)
+    run.record("11-voice", heard=heard, changed=[
+        r for r in run.log.records() if r["event"] == "voice.changed"][changes:])
+
+
+async def end_call(run: Run, project: Path) -> None:
+    """"OK, let's stop here": Prism says goodbye, the call ends, and the band says so. Last."""
+    start = await run.say("Okay, let's stop here.")
+    heard = await run.reply("12-end-call", start, quiet_s=2.0, cap_s=30)
+    band = await run.terminal.seen(r"Prism voice stopped: You ended the call\.", 30)
+    run.record("12-end-call", heard=heard, band_stopped=bool(band),
+               band=run.screen("12-end-call"))
+
+
 SCENARIOS = {"1": quick_question, "2": coding_task, "3": typed_message, "4": progress_question,
-             "5": stop, "6": permission_prompt, "7": follow_up, "8": band_stop}
+             "5": stop, "6": permission_prompt, "7": follow_up, "8": band_stop,
+             "9": web_search, "a": suggestion, "b": change_voice, "c": end_call}
 
 
 # --- Entry points -------------------------------------------------------------------------------
@@ -627,7 +680,12 @@ async def with_claude_code(args, out: Path, rime: Rime) -> None:
     config = out / "claude-config"
     make_project(project)
     install_plugin(config, project, args)
-    term = Terminal(["claude"], claude_env(config), project, out / "terminal.raw")
+    env = claude_env(config)
+    if args.prompt_suggestions:
+        # An API-key session like this one showed no prompt suggestions on its own (12-12).
+        # The --prompt-suggestions flag is for print mode only.
+        env["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"] = "1"
+    term = Terminal(["claude"], env, project, out / "terminal.raw")
     try:
         await term.wait_for("❯", 60)
         await asyncio.sleep(2)
@@ -730,6 +788,8 @@ async def main() -> None:
                         help="which scenarios to run, in the order given (default: 1-6)")
     parser.add_argument("--linger-s", type=float, default=0,
                         help="seconds to stay on the call after the scenarios, recording")
+    parser.add_argument("--prompt-suggestions", action="store_true",
+                        help="start Claude Code with its prompt suggestions turned on")
     parser.add_argument("--page-only", metavar="URL")
     parser.add_argument("--mic-wav", type=Path)
     args = parser.parse_args()

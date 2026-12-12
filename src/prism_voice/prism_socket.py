@@ -154,6 +154,11 @@ class UserLines:
         self._untranscribed: set[str] = set()
         self._changed = asyncio.Event()
 
+    @property
+    def heard(self) -> int:
+        """How many lines the user has said so far."""
+        return len(self._lines)
+
     def user_started(self, item_id: str) -> None:
         self._untranscribed.add(item_id)
 

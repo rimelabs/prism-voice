@@ -145,6 +145,10 @@ class TaskBoard:
             task.state = TaskState.DROPPED
         return task
 
+    def latest(self) -> Task | None:
+        """The task added last, in any state."""
+        return self._tasks[-1] if self._tasks else None
+
     def running(self) -> Task | None:
         return next((task for task in self._tasks if task.state is TaskState.RUNNING), None)
 
