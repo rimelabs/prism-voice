@@ -14,9 +14,11 @@ the synthesized speech and the transcripts. Neither key is printed or written an
 from another machine) with Chromium's own fake microphone playing --mic-wav, and records what
 the page plays. That checks a forwarded page gets the mic and plays sound.
 
-Six scenarios, in order (--scenarios picks some): a quick question, a coding task, a typed
-message Prism is then asked about, a progress question mid-task, a stop, and a permission
-prompt. Each writes its reply audio and transcript under --out; summary.json has them all.
+Seven scenarios (--scenarios picks some, in the order given): a quick question, a coding task,
+a typed message Prism is then asked about, a progress question mid-task, a stop, a permission
+prompt, and a follow-up that leans on the coding task ("do the same for divide"). Each writes
+its reply audio and transcript under --out; summary.json has them all, and prompts.json has
+every prompt Claude Code received, from its own transcript.
 """
 
 from __future__ import annotations
@@ -397,6 +399,22 @@ def install_plugin(config: Path, project: Path, args) -> None:
         done.check_returncode()
 
 
+def prompts_received(config: Path) -> list[str]:
+    """Every prompt Claude Code received, in order, as its transcript has it."""
+    prompts = []
+    for path in sorted((config / "projects").rglob("*.jsonl"), key=lambda p: p.stat().st_mtime):
+        for line in path.read_text().splitlines():
+            entry = json.loads(line)
+            content = (entry.get("message") or {}).get("content")
+            if entry.get("type") != "user" or entry.get("isMeta"):
+                continue
+            if isinstance(content, list):  # Tool results come back as user entries too.
+                content = "".join(b.get("text", "") for b in content if b.get("type") == "text")
+            if content:
+                prompts.append(content)
+    return prompts
+
+
 def session_cost(config: Path) -> float:
     """What the session's turns cost, from the usage Claude Code wrote to its transcript."""
     prices = {"sonnet": (3.0, 15.0, 0.30, 3.75), "opus": (15.0, 75.0, 1.50, 18.75),
@@ -454,6 +472,20 @@ async def coding_task(run: Run, project: Path) -> None:
                multiply_in_calc="def multiply" in (project / "calc.py").read_text(),
                pytest=tests.strip().splitlines()[-1:])
     run.screen("2-coding-task")
+
+
+async def follow_up(run: Run, project: Path) -> None:
+    """A request that only makes sense after the coding task: Claude Code's own session history
+    has to carry what "the same" means, as the voice request holds only the user's words."""
+    ended = turns_ended(run)
+    start = await run.say("Do the same for divide.")
+    heard = await run.reply("7-follow-up", start, until=lambda: turns_ended(run) > ended,
+                            cap_s=300)
+    tests = await output("python3", "-m", "pytest", "-q", cwd=project)
+    calc = (project / "calc.py").read_text()
+    run.record("7-follow-up", heard=heard, divide_in_calc="def divide" in calc,
+               test_divide="def test_divide" in (project / "test_calc.py").read_text(),
+               pytest=tests.strip().splitlines()[-1:])
 
 
 async def typed_message(run: Run, project: Path) -> None:
@@ -533,7 +565,7 @@ async def permission_prompt(run: Run, project: Path) -> None:
 
 
 SCENARIOS = {"1": quick_question, "2": coding_task, "3": typed_message, "4": progress_question,
-             "5": stop, "6": permission_prompt}
+             "5": stop, "6": permission_prompt, "7": follow_up}
 
 
 # --- Entry points -------------------------------------------------------------------------------
@@ -583,6 +615,9 @@ async def with_claude_code(args, out: Path, rime: Rime) -> None:
         await term.type_line("/prism off")
         await asyncio.sleep(3)
         term.close()
+        prompts = prompts_received(config)
+        (out / "prompts.json").write_text(json.dumps(prompts, indent=1))
+        print("Prompts Claude Code received:\n" + json.dumps(prompts, indent=1))
         cost = session_cost(config)
         print(f"Claude Code spend (from transcript usage): ${cost}")
         (out / "cost.txt").write_text(f"{cost}\n")
@@ -633,7 +668,7 @@ async def main() -> None:
     parser.add_argument("--rime-key-file", type=Path, default=Path.home() / ".rime-api-key")
     parser.add_argument("--chrome", help="a Chrome or Chromium to use instead of Playwright's")
     parser.add_argument("--scenarios", default="123456",
-                        help="which scenarios to run, in order (default: all six)")
+                        help="which scenarios to run, in the order given (default: 1-6)")
     parser.add_argument("--page-only", metavar="URL")
     parser.add_argument("--mic-wav", type=Path)
     args = parser.parse_args()
