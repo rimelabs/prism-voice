@@ -36,6 +36,7 @@ from rimelabs_sdk import realtime as r
 from . import wire
 from .announcer import Announcer
 from .instructions import (
+    GREETING_AFTER_HISTORY_INSTRUCTION,
     GREETING_INSTRUCTION,
     SPEEDS,
     DelegationMode,
@@ -234,6 +235,8 @@ class Desk:
                 self._finished(task)
         elif isinstance(event, wire.Suggested):
             self._suggested(event.text)
+        elif isinstance(event, wire.SessionHistory):
+            self.recap.seed(event.messages)
         elif isinstance(event, wire.Permission):
             self.board.permission_asked(event)
         elif isinstance(event, wire.SessionState):
@@ -473,6 +476,8 @@ class Desk:
 
 
 def _fields(event: wire.PluginEvent) -> dict[str, Any]:
+    if isinstance(event, wire.SessionHistory):
+        return {"messages": len(event.messages)}  # The session's text is in its transcript.
     return {key: value for key, value in vars(event).items()} if hasattr(event, "__dict__") else {}
 
 
@@ -692,7 +697,9 @@ class VoiceCall:
 
     async def _greet(self, session: r.RealtimeSession) -> None:
         try:
-            await session.request_reply(instruction=GREETING_INSTRUCTION)
+            await session.request_reply(instruction=(
+                GREETING_AFTER_HISTORY_INSTRUCTION if self.desk.recap.has_history
+                else GREETING_INSTRUCTION))
         except (RimeError, r.RealtimeAdmissionTimeout) as error:
             self.log("prism", "greeting.failed", error=repr(error))
 

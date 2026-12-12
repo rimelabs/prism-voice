@@ -132,6 +132,39 @@ test('/prism starts the bridge with the key in its environment, not its argv', {
   expect(open.env?.PRISM_VOICE_PROGRESS_LINES).toBe('true')
 })
 
+test('/prism tells the bridge the session so far: prompts and replies, no tool output', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const asked: unknown[] = []
+  on('session.messages', (_, e) => {
+    asked.push(e)
+    return { value: [
+      { role: 'user', text: 'add unit conversions to the calculator', toolUses: [] },
+      { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'tu1', tool: 'Bash', input: { command: 'pytest' } }] },
+      { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'tu1', text: '3 passed TOOL-OUTPUT', isError: false }] },
+      { role: 'user', text: 'TOOL-OUTPUT as text', toolUses: [], toolResults: [{ tool_use_id: 'tu2', text: 'x', isError: false }] },
+      { role: 'assistant', text: 'Added feet to meters, with tests.', toolUses: [] },
+    ] }
+  })
+  await startVoice($, clock)
+
+  expect(asked).toEqual([{ last: 40 }])
+  expect(bridge.of('history')).toEqual([{ type: 'history', messages: [
+    { role: 'user', text: 'add unit conversions to the calculator' },
+    { role: 'assistant', text: 'Added feet to meters, with tests.' },
+  ] }])
+})
+
+test('a fresh session sends no history', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('session.messages', () => ({ value: [] }))
+  await startVoice($, clock)
+  expect(bridge.of('history')).toEqual([])
+})
+
 test('with progress lines off, the bridge is told so', { options: { progress_lines: false } }, async ($, on) => {
   engine(on)
   const clock = mock.clock(on)

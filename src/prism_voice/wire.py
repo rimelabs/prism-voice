@@ -17,6 +17,7 @@ from typing import Any
 
 TURN_END_REASONS = ("answer", "aborted", "refusal", "error")
 SESSION_STATUSES = ("busy", "waiting", "idle")
+PAST_ROLES = ("user", "assistant")
 
 
 class WireError(ValueError):
@@ -73,6 +74,20 @@ class Suggested:
 
 
 @dataclass(frozen=True)
+class PastMessage:
+    role: str  # One of PAST_ROLES.
+    text: str
+
+
+@dataclass(frozen=True)
+class SessionHistory:
+    """The session's messages from before voice started, oldest first: their text only, without
+    tool calls or tool output. Sent once, right after the bridge starts."""
+
+    messages: tuple[PastMessage, ...]
+
+
+@dataclass(frozen=True)
 class Permission:
     """A tool call that will ask the person, as no hook decided it."""
 
@@ -103,8 +118,20 @@ class Stop:
     """The band's Stop button: stop what Claude Code is doing."""
 
 
-PluginEvent = (Typed | TurnStarted | TurnStep | TurnEnded | Suggested | Permission
-               | SessionState | OpenWindow | Mute | Stop)
+PluginEvent = (Typed | TurnStarted | TurnStep | TurnEnded | Suggested | SessionHistory
+               | Permission | SessionState | OpenWindow | Mute | Stop)
+
+
+def _past_messages(event: dict[str, Any]) -> tuple[PastMessage, ...]:
+    messages = event.get("messages")
+    if not isinstance(messages, list):
+        raise WireError("history: messages must be a list")
+    past = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise WireError("history: each message must be an object")
+        past.append(PastMessage(_one_of(message, "role", PAST_ROLES), _text(message, "text")))
+    return tuple(past)
 
 
 def _text(event: dict[str, Any], key: str) -> str:
@@ -166,6 +193,8 @@ def parse_event(line: str) -> PluginEvent:
                          _one_of(event, "reason", TURN_END_REASONS))
     if kind == "suggested":
         return Suggested(_text(event, "text"))
+    if kind == "history":
+        return SessionHistory(_past_messages(event))
     if kind == "permission":
         return Permission(_text(event, "tool"), _text(event, "target"))
     if kind == "state":

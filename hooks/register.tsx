@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Child, EngineInterface as Engine, PluginOptions, Register } from 'claude-code'
+import type { Child, EngineInterface as Engine, PluginOptions, Register, SessionMessage } from 'claude-code'
 
 import type { PrismVoiceBand } from '../types'
 
@@ -17,6 +17,7 @@ type SessionEvent =
   | { type: 'turn.step'; turn: string; text: string; tools: { name: string; target: string }[] }
   | { type: 'turn.ended'; turn: string; answer: string; reason: string }
   | { type: 'suggested'; text: string }
+  | { type: 'history'; messages: { role: 'user' | 'assistant'; text: string }[] }
   | { type: 'permission'; tool: string; target: string }
   | { type: 'state'; status: string; waiting_for: string | null }
   | { type: 'open' }
@@ -241,6 +242,26 @@ async function startBridge($: Engine, options: PluginOptions): Promise<void> {
   const started: Bridge = { child: token, waiting: [] }
   bridge = started
   void relay($, started)
+  await sendHistory($)
+}
+
+/** How many of the session's newest messages the bridge gets when voice starts. */
+const HISTORY_MESSAGES = 40
+
+/**
+ * The session so far, so Prism knows what the user was doing before the call: the text of
+ * prompts and replies, never tool calls or their output. The bridge trims and caps it.
+ */
+async function sendHistory($: Engine): Promise<void> {
+  const found = await $.session.messages({ last: HISTORY_MESSAGES }).catch((error: unknown) => {
+    $.ui.log(`prism-voice: could not read the session's history: ${error}`, { to: 'debug' })
+    return undefined
+  })
+  if (!Array.isArray(found)) return
+  const messages = (found as SessionMessage[])
+    .filter(m => m.text.trim() !== '' && (m.toolResults?.length ?? 0) === 0)
+    .map(m => ({ role: m.role, text: m.text }))
+  if (messages.length > 0) await send($, { type: 'history', messages })
 }
 
 async function stopBridge($: Engine): Promise<void> {
