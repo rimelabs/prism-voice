@@ -52,6 +52,10 @@ function onStatus(m) {
   } else if (m.state === "listening") {
     setStatus("Connected. Talk to Claude Code.", "live");
     start();
+  } else if (m.state === "ended") {
+    over = true;
+    setStatus(m.detail);
+    callOver();
   } else {
     over = true;
     setStatus(m.detail || "A call is already open for this session.", "bad");

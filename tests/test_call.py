@@ -40,10 +40,23 @@ async def test_first_update_turns_on_client_delegation(monkeypatch, tmp_path):
         assert session["delegation"]["type"] == "client"
         assert session["delegation"]["client"] == {"timeout_ms": 300000}
         names = {tool["function"]["name"] for tool in session["tools"]}
-        assert names == {"check_claude_code", "stop_claude_code"}
+        assert names == {"check_claude_code", "stop_claude_code", "end_call", "set_voice"}
         # Its reply to the tool's output says the work stopped; a line before it would repeat it.
         assert ("call stop_claude_code right away, without saying anything first"
                 in session["instructions"])
+
+
+@pytest.mark.parametrize("delegation", ["client", "tool"])
+async def test_prism_is_told_claude_code_can_search_the_web_and_can_you_is_a_request(
+        monkeypatch, tmp_path, delegation):
+    # Prism is trained as a voice assistant that can't browse: told only about code, it
+    # answered "can you search the web for…" with no.
+    async with running_call(monkeypatch, tmp_path, delegation=delegation) as call:
+        instructions = call.prism.settings["instructions"]
+        assert "Claude Code can read, write and run code" in instructions
+        assert "search the web and read web pages" in instructions
+        assert ('"Can you…?" about something Claude Code can do is a request: say yes and hand '
+                "it over. Never say you can't do something Claude Code can do.") in instructions
 
 
 async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypatch, tmp_path):
@@ -92,6 +105,55 @@ async def test_the_result_answers_the_delegation_once_and_asks_for_no_reply(monk
         assert call.prism.answers("call_1") == [
             {"answer": "I added two tests: (code on screen)"}]
         assert call.prism.proactive_replies() == []
+
+
+# --- Claude Code's suggested next prompt ------------------------------------------------------
+
+
+async def finish_voice_task(call, text: str, delegation: str, turn: str, answer: str) -> None:
+    await voice_task(call, text, delegation, turn)
+    call.desk.on_plugin_event(wire.TurnEnded(turn=turn, answer=answer, reason="answer"))
+    await call.prism.until(lambda: call.prism.answers(delegation))
+
+
+async def test_after_a_voice_result_prism_offers_claude_codes_suggestion_and_a_yes_takes_it(
+        monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await finish_voice_task(call, "add multiply", "call_1", "u1", "Added multiply.")
+        call.desk.on_plugin_event(wire.Suggested("run the tests"))
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        assert call.prism.system_notes()[-1] == (
+            'Claude Code suggests the user\'s next request could be: "run the tests"')
+        instruction = call.prism.proactive_replies()[-1]["response"]["prism_instruction"]
+        assert instruction.startswith("Offer it to the user in one short question")
+        say(call.prism, "item_2", "yes please")
+        call.prism.delegate("resp_2", "call_2")
+        submit = await call.plugin.next("submit", 2)
+        # "yes please" alone would mean nothing to Claude Code: its suggestion isn't in its
+        # conversation.
+        assert submit["text"] == ('The user was offered your suggested next prompt, "run the '
+                                  'tests", and said:\nyes please')
+
+
+async def test_a_suggestion_is_not_offered_after_a_typed_request_or_once_the_user_spoke(
+        monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.desk.on_plugin_event(wire.Typed("rename foo"))
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None, text="rename foo"))
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Renamed.", reason="answer"))
+        call.desk.on_plugin_event(wire.Suggested("commit this"))
+        await asyncio.sleep(QUIET_S * 3)
+        assert call.prism.proactive_replies() == []  # The terminal shows it already.
+
+        await finish_voice_task(call, "add multiply", "call_2", "u2", "Added multiply.")
+        call.desk.on_plugin_event(wire.Suggested("run the tests"))
+        say(call.prism, "item_3", "thanks")  # Before Prism was quiet: the moment has passed.
+        await asyncio.sleep(QUIET_S * 3)
+        assert call.prism.proactive_replies() == []
+        say(call.prism, "item_4", "now add divide")
+        call.prism.delegate("resp_4", "call_4")
+        submit = await call.plugin.next("submit", 2)
+        assert submit["text"] == "thanks\nnow add divide"
 
 
 async def test_a_failed_turn_answers_status_failed(monkeypatch, tmp_path):
@@ -263,7 +325,7 @@ async def test_tool_mode_offers_call_claude_code_and_announces_the_result(monkey
         session = call.prism.settings
         assert "delegation" not in session
         assert {tool["function"]["name"] for tool in session["tools"]} == {
-            "call_claude_code", "check_claude_code", "stop_claude_code"}
+            "call_claude_code", "check_claude_code", "stop_claude_code", "end_call", "set_voice"}
         call.prism.tool_call("resp_1", "tool_1", "call_claude_code",
                              {"request": "add a test for the parser"})
         submit = await call.plugin.next("submit")

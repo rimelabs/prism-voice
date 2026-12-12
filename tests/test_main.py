@@ -118,6 +118,55 @@ async def test_the_bridge_child_speaks_json_lines_and_answers_a_delegation(tmp_p
         await runner.cleanup()
 
 
+async def test_ending_the_call_by_voice_ends_the_bridge_with_the_reason_in_the_last_view(tmp_path):
+    prisms: list[FakePrism] = []
+    runner, prism_url = await fake_prism_server(prisms)
+    env = {**os.environ, "PRISM_VOICE_PRISM_URL": prism_url, "PRISM_VOICE_NO_WINDOW": "1",
+           "PRISM_VOICE_DATA_DIR": str(tmp_path), "PRISM_VOICE_PORT": "0",
+           "PYTHONPATH": str(ROOT / "src")}
+    env.pop("RIME_API_KEY", None)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "prism_voice", env=env, cwd=tmp_path,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+    seen: list[str] = []
+    try:
+        url = (await read_command(child.stdout, "view", seen))["page"]
+        origin = "/".join(url.split("/", 3)[:3])
+        async with aiohttp.ClientSession() as http:
+            async with http.ws_connect(url + "ws", headers={"Origin": origin}) as page:
+                async with asyncio.timeout(10):
+                    while not prisms or prisms[0].settings is None:
+                        await asyncio.sleep(0.05)
+                prism = prisms[0]
+                await asyncio.sleep(0.2)
+                prism.tool_call("resp_1", "tool_1", "end_call", {})
+                await prism.tool_output_for("tool_1", timeout=10)
+                prism.end_response("resp_1")  # Its continuation is the goodbye.
+                statuses = []
+                async with asyncio.timeout(10):
+                    async for message in page:
+                        if message.type is aiohttp.WSMsgType.TEXT:
+                            statuses.append(json.loads(message.data))
+                assert [m for m in statuses if m["type"] == "status"][-1] == {
+                    "type": "status", "state": "ended",
+                    "detail": "You ended the call. Run /prism in Claude Code to talk again."}
+        # The plugin closed nothing, stdin included: the bridge exits on its own, and the band
+        # keeps its last word.
+        async with asyncio.timeout(10):
+            rest = await child.stdout.read()
+            await child.wait()
+        views = [json.loads(line) for line in [*seen, *rest.decode().splitlines()]
+                 if json.loads(line)["type"] == "view"]
+        assert child.returncode == 0
+        assert (views[-1]["voice"], views[-1]["notice"]) == ("closed", "You ended the call.")
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+        await runner.cleanup()
+
+
 async def run_to_exit(tmp_path, **overrides) -> tuple[int, list[dict]]:
     env = {**os.environ, "PRISM_VOICE_NO_WINDOW": "1", "PRISM_VOICE_DATA_DIR": str(tmp_path),
            "PYTHONPATH": str(ROOT / "src"), **overrides}

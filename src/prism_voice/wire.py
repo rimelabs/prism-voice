@@ -65,6 +65,14 @@ class TurnEnded:
 
 
 @dataclass(frozen=True)
+class Suggested:
+    """Claude Code's guess at the user's next prompt, made after a turn (the dim suggestion in
+    its prompt box)."""
+
+    text: str
+
+
+@dataclass(frozen=True)
 class Permission:
     """A tool call that will ask the person, as no hook decided it."""
 
@@ -95,8 +103,8 @@ class Stop:
     """The band's Stop button: stop what Claude Code is doing."""
 
 
-PluginEvent = (Typed | TurnStarted | TurnStep | TurnEnded | Permission | SessionState
-               | OpenWindow | Mute | Stop)
+PluginEvent = (Typed | TurnStarted | TurnStep | TurnEnded | Suggested | Permission
+               | SessionState | OpenWindow | Mute | Stop)
 
 
 def _text(event: dict[str, Any], key: str) -> str:
@@ -156,6 +164,8 @@ def parse_event(line: str) -> PluginEvent:
     if kind == "turn.ended":
         return TurnEnded(_text(event, "turn"), _text(event, "answer"),
                          _one_of(event, "reason", TURN_END_REASONS))
+    if kind == "suggested":
+        return Suggested(_text(event, "text"))
     if kind == "permission":
         return Permission(_text(event, "tool"), _text(event, "target"))
     if kind == "state":

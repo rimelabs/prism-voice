@@ -12,13 +12,16 @@
 The Desk outlives calls: a task can run while the page is closed, and its result is announced
 on the next call. A VoiceCall carries the page's audio, routes Prism's events to the
 UserLines, the Announcer and the tool rounds, and reconnects when Prism closes an idle
-conversation.
+conversation. It answers the call's own tools, end_call and set_voice; the Desk answers those
+about Claude Code. An ended call ends voice for the session: the bridge exits.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -32,6 +35,7 @@ from . import wire
 from .announcer import Announcer
 from .instructions import (
     GREETING_INSTRUCTION,
+    SPEEDS,
     DelegationMode,
     delegation_settings,
     prism_instructions,
@@ -49,6 +53,13 @@ STOPPED_ANSWER = "Stopped before it finished, as the user asked."
 LATER = "I'll tell you the result when it's done."
 RESULT_INSTRUCTION = ("Tell the user in one or two short sentences what Claude Code's result "
                       "says. Don't read code, file paths or symbols aloud.")
+OFFER_INSTRUCTION = ("Offer it to the user in one short question, such as \"Want me to …?\" "
+                     "Hand it to Claude Code only if they say yes.")
+SUGGESTION_FRESH_S = 30.0  # A suggestion this soon after a voice result is about that result.
+END_CONFIRM_S = 30.0  # How long a yes to "end the call anyway?" counts.
+GOODBYE_CAP_S = 10.0  # The call closes this long after end_call at the latest.
+ENDED_NOTICE = "You ended the call."
+ENDED_PAGE_NOTICE = "You ended the call. Run /prism in Claude Code to talk again."
 
 
 @dataclass(frozen=True)
@@ -94,6 +105,26 @@ class StoppedBy(Enum):
                 "Don't pick it up again unless they ask.")
 
 
+class Ending(Enum):
+    """The user's request, by voice, to end the call (end_call). It ends voice for the session,
+    as /prism off does: the bridge exits, and the band says /prism starts it again. Claude
+    Code's work goes on in the terminal."""
+
+    ON = "the call goes on"
+    CONFIRMING = "end_call came while Claude Code works: Prism asks the user first"
+    GOODBYE = "Prism says goodbye; the call closes once it has played"
+    ENDED = "the call is over; the bridge exits"
+
+
+@dataclass(frozen=True)
+class Speech:
+    """The voice and speed the user chose by voice (set_voice); None keeps Prism's default.
+    Kept by the Desk, so a renewed conversation or a reopened page sounds the same."""
+
+    voice: str | None = None
+    speed: float | None = None
+
+
 @dataclass(eq=False)
 class VoiceRequest:
     task: Task
@@ -116,6 +147,13 @@ class Desk:
         self.panel = Panel(plugin)
         self._requests: dict[str, VoiceRequest] = {}  # By task id.
         self._work: set[asyncio.Task[Any]] = set()
+        # Claude Code's suggested next prompt, once Prism offered it; the next voice request
+        # says it was offered, as "yes" alone means nothing to Claude Code.
+        self._offered: str | None = None
+        self.speech = Speech(voice=settings.voice)
+        self.ending = Ending.ON
+        self._confirm_until = 0.0
+        self.ended = asyncio.Event()  # Set with Ending.ENDED: the bridge exits.
 
     # --- What Prism is offered -----------------------------------------------------------
     @property
@@ -134,6 +172,7 @@ class Desk:
     def on_plugin_event(self, event: wire.PluginEvent) -> None:
         self.log("plugin", type(event).__name__, **_fields(event))
         if isinstance(event, wire.Typed):
+            self._offered = None  # The user went to the terminal.
             self.board.typed(event.text)
             self.announcer.note(f'The user typed to Claude Code in the terminal: "{event.text}"')
         elif isinstance(event, wire.TurnStarted):
@@ -146,6 +185,8 @@ class Desk:
             task = self.board.turn_ended(event)
             if task is not None:
                 self._finished(task)
+        elif isinstance(event, wire.Suggested):
+            self._suggested(event.text)
         elif isinstance(event, wire.Permission):
             self.board.permission_asked(event)
         elif isinstance(event, wire.SessionState):
@@ -171,6 +212,24 @@ class Desk:
             request.delivery = Delivery.SETTLED
             self.announcer.announce(_voice_result(task), RESULT_INSTRUCTION)
 
+    def _suggested(self, text: str) -> None:
+        """Claude Code's guess at the user's next prompt. Prism offers it only right after a
+        voice request's result, and only while nothing else has happened since: no new task,
+        no word from the user. A typed request's suggestion is in the terminal already."""
+        last = self.board.latest()
+        if (last is None or last.origin is not Origin.VOICE or last.state is not TaskState.DONE
+                or time.monotonic() - (last.ended_at or 0.0) > SUGGESTION_FRESH_S):
+            return
+        heard = self.user_lines.heard
+
+        def offered() -> None:
+            self._offered = text
+
+        self.announcer.announce(
+            f'Claude Code suggests the user\'s next request could be: "{text}"', OFFER_INSTRUCTION,
+            still_due=lambda: self.board.latest() is last and self.user_lines.heard == heard,
+            on_noted=offered)
+
     def _permission_waiting(self, change: PermissionWaiting) -> None:
         request = self._requests.get(change.task.id) if change.task else None
         if request is not None and request.delivery is Delivery.ANSWER:
@@ -189,6 +248,10 @@ class Desk:
 
     async def _take_delegation(self, delegation_id: str, socket: DelegatingSocket) -> None:
         text = await self.user_lines.take(self.settings.transcript_wait_s)
+        offered, self._offered = self._offered, None
+        if offered is not None and text:
+            text = (f'The user was offered your suggested next prompt, "{offered}", and '
+                    f'said:\n{text}')
         if not text:
             await self._send(socket, delegation_id, json.dumps({"answer": (
                 "Partial: Nothing went to Claude Code: no request was heard. Ask the user what "
@@ -269,10 +332,33 @@ class Desk:
             text = str(arguments.get("request") or "").strip()
             if not text:
                 return "Nothing went to Claude Code: the request was empty. Ask the user."
+            self._offered = None  # Prism's own words for the request carry what it offered.
             self._submit(text, Delivery.ANNOUNCE)
             return json.dumps({"status": "pending", "message": (
                 "Claude Code is working on it. Its result will be told to you when it is done.")})
         return f"There is no tool named {name}."
+
+    # --- Ending the call ---------------------------------------------------------------------
+    def end_call(self) -> str:
+        """end_call's answer. While Claude Code works, "let's stop here" could mean the work, so
+        the first end_call only has Prism ask; a second one soon after ends the call."""
+        working = self.board.running() or next(iter(self.board.queued_voice()), None)
+        now = time.monotonic()
+        confirmed = self.ending is Ending.CONFIRMING and now <= self._confirm_until
+        if working is not None and not confirmed:
+            self.ending = Ending.CONFIRMING
+            self._confirm_until = now + END_CONFIRM_S
+            return (f"Not ended: Claude Code is still working on {working.label()}. Ask the user "
+                    "if they want to end the call anyway; the work goes on in the terminal. If "
+                    "they say yes, call end_call again.")
+        self.ending = Ending.GOODBYE
+        self.log("desk", "end_call", working=working and working.id)
+        return 'The call ends after this reply. Say a short goodbye, such as "Okay, bye for now."'
+
+    def call_ended(self) -> None:
+        self.ending = Ending.ENDED
+        self.panel.call(wire.Voice.CLOSED, ENDED_NOTICE)
+        self.ended.set()
 
     def stop(self, by: StoppedBy) -> str:
         """Stop the running turn (voice or typed) and drop the voice requests queued behind it."""
@@ -414,6 +500,29 @@ class ToolRounds:
                      error=str(error))
 
 
+class Goodbye:
+    """After an accepted end_call, the goodbye Prism says: the first reply to start. It is said
+    once that reply has ended and the page has played it."""
+
+    def __init__(self) -> None:
+        self.reply: str | None = None
+        self._reply_ended = False
+        self.said = asyncio.Event()
+
+    def reply_started(self, response_id: str) -> None:
+        if self.reply is None:
+            self.reply = response_id
+
+    def reply_ended(self, response_id: str, playing: bool) -> None:
+        if response_id == self.reply:
+            self._reply_ended = True
+            self.playback_changed(playing)
+
+    def playback_changed(self, playing: bool) -> None:
+        if self._reply_ended and not playing:
+            self.said.set()
+
+
 class VoiceCall:
     """One page's call: the mic and speaker, and Prism conversations until the page leaves."""
 
@@ -425,12 +534,13 @@ class VoiceCall:
         self.rime = rime
         self.log = log
         self.mic = MicSource()
-        self.playback = BrowserPlayback(page, on_playing=desk.panel.playing)
+        self.playback = BrowserPlayback(page, on_playing=self._playing)
         self._session: r.RealtimeSession | None = None
         self._rounds: ToolRounds | None = None
         self._greeting = Greeting.UNHEARD
         self._ending = False
         self._side: set[asyncio.Task[Any]] = set()
+        self._goodbye: Goodbye | None = None  # Set by an accepted end_call.
 
     async def run(self) -> None:
         self._state(wire.Voice.CONNECTING)
@@ -450,6 +560,8 @@ class VoiceCall:
             for task in self._side:
                 task.cancel()
             await asyncio.gather(reading, *self._side, return_exceptions=True)
+            if self.desk.ending is Ending.GOODBYE:
+                self.desk.call_ended()
             self.desk.panel.page_left()
 
     async def _read_page(self) -> None:
@@ -492,7 +604,8 @@ class VoiceCall:
                     delegation=self.desk.delegation,
                     on_delegation=self._on_delegation,
                     endpoint=self.settings.prism_url,
-                    voice=self.settings.voice,
+                    voice=self.desk.speech.voice,
+                    speed=self.desk.speech.speed,
                     instructions=self.desk.instructions,
                     tools=self.desk.tools,
                 ) as session:
@@ -500,7 +613,7 @@ class VoiceCall:
                         return
                     failures = 0
                     self._session = session
-                    self._rounds = ToolRounds(session, self.desk.on_tool_call, self.log)
+                    self._rounds = ToolRounds(session, self._answer_tool, self.log)
                     self.desk.announcer.attach(session)
                     self.log("prism", "connected", session=session.info.session_id)
                     self._state(wire.Voice.LISTENING)
@@ -526,6 +639,59 @@ class VoiceCall:
             finally:
                 self.desk.announcer.detach()
                 self._session = None
+
+    # --- The call's own tools: end_call and set_voice ------------------------------------------
+    async def _answer_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        """The call's own tools are answered here; the rest, about Claude Code, by the Desk."""
+        if name == "end_call":
+            output = self.desk.end_call()
+            if self.desk.ending is Ending.GOODBYE and self._goodbye is None:
+                self._goodbye = Goodbye()
+                self._spawn(self._close_after_goodbye(self._goodbye))
+            return output
+        if name == "set_voice":
+            return await self._set_voice(arguments)
+        return await self.desk.on_tool_call(name, arguments)
+
+    async def _close_after_goodbye(self, goodbye: Goodbye) -> None:
+        """Ends the call once the goodbye has played: the reply after end_call's round, then the
+        page's playback of it. Capped, so a goodbye that never comes still ends the call."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(GOODBYE_CAP_S):
+                await goodbye.said.wait()
+        self.log("prism", "call.ending", goodbye=goodbye.reply)
+        self.page.show({"type": "status", "state": "ended", "detail": ENDED_PAGE_NOTICE})
+        self._ending = True
+        self.mic.close()  # Lets run_conversation close Prism; run() then ends the call.
+
+    def _playing(self, playing: bool) -> None:
+        self.desk.panel.playing(playing)
+        if self._goodbye is not None:
+            self._goodbye.playback_changed(self.playback.playing)
+
+    async def _set_voice(self, arguments: dict[str, Any]) -> str:
+        voice = str(arguments.get("voice") or "").strip().lower() or None
+        speed = arguments.get("speed")
+        if isinstance(speed, (int, float)) and not isinstance(speed, bool):
+            speed = round(min(max(float(speed), SPEEDS[0]), SPEEDS[1]), 2)
+        else:
+            speed = None
+        session = self._session
+        if voice is None and speed is None:
+            return "Nothing changed: no voice or speed was given."
+        if session is None:
+            return "Nothing changed: Prism is reconnecting."
+        try:
+            info = await session.update(voice=voice, speed=speed)
+        except r.RimeRealtimeError as error:
+            if error.fault.code == "invalid_voice":
+                return (f"Nothing changed: there is no voice named {voice}. Offer the user a "
+                        "few from set_voice's list.")
+            return f"Nothing changed: Prism refused it ({error.fault.code})."
+        self.desk.speech = Speech(voice=info.voice, speed=info.speed)
+        self.log("prism", "voice.changed", voice=info.voice, speed=info.speed)
+        return (f"Done: from now on you speak as {info.voice} at speed {info.speed}. Say one "
+                "short line in the new voice.")
 
     def _state(self, voice: wire.Voice, notice: str = "") -> None:
         """The call's state, on the page and in Claude Code's band."""
@@ -559,12 +725,16 @@ class VoiceCall:
             self.log("prism", "assistant.text", text=p.text)
         elif isinstance(p, r.ResponseStarted):
             announcer.reply_started(p.response.response_id)
+            if self._goodbye is not None:
+                self._goodbye.reply_started(p.response.response_id)
             self.log("prism", "response.started", response=p.response.response_id, cause=p.cause)
         elif isinstance(p, r.ResponseEnded):
             announcer.reply_ended(p.response.response_id)
             self.log("prism", "response.ended", response=p.response.response_id, status=p.status)
             if self._rounds is not None:
                 self._rounds.on_response_ended(p)
+            if self._goodbye is not None:
+                self._goodbye.reply_ended(p.response.response_id, self.playback.playing)
         elif isinstance(p, r.ToolCall):
             self.log("prism", "tool.call", name=p.name, arguments=p.arguments)
             if self._rounds is not None:

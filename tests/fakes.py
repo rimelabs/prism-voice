@@ -16,6 +16,7 @@ from typing import Any
 from prism_voice import wire
 
 WAIT_S = 3.0
+VOICES = ("astra", "aurora", "lyra", "orion")  # The fake's voices; any other is invalid_voice.
 
 
 class FakePrism:
@@ -33,6 +34,8 @@ class FakePrism:
         self._ids = itertools.count(1)
         self.delegations: set[str] = set()
         self.timed_out: set[str] = set()
+        self.voice = "astra"
+        self.speed = 1.0
         self.emit("session.created", session={"id": "sess_fake", "voice": "astra"})
 
     # Server side
@@ -112,10 +115,20 @@ class FakePrism:
         if kind == "session.update":
             if self.settings is None:
                 self.settings = event["session"]
+            update = event["session"]
+            if update.get("voice") not in (None, *VOICES):
+                # As London's Prism answered an unknown voice on 2026-12-12.
+                self.emit("error", error={
+                    "code": "invalid_voice",
+                    "message": f'"{update["voice"]}" isn\'t one of this deployment\'s voices',
+                    "owner": {"event_id": event["event_id"]}})
+                return
+            self.voice = update.get("voice") or self.voice
+            self.speed = update.get("speed", self.speed)
             self.emit(
                 "session.updated",
                 prism_request_event_id=event["event_id"],
-                session={"id": "sess_fake", "voice": "astra"},
+                session={"id": "sess_fake", "voice": self.voice, "speed": self.speed},
             )
             self.emit("prism.typed_input.ready")
         elif kind == "conversation.item.create":
