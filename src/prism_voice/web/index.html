@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Claude Code, by voice</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header>
+    <h1>Claude Code <span>by voice</span></h1>
+    <span id="status" class="status">connecting</span>
+  </header>
+  <section id="controls">
+    <button id="mic" disabled>Start</button>
+    <button id="stop" title="Stops what Claude Code is doing now. The call goes on.">Stop Claude Code</button>
+    <button id="end-call">End call</button>
+  </section>
+  <p class="hint" id="hint">Use headphones. Muted? Hold Space to talk.</p>
+  <section id="work"><b>Claude Code</b> <span id="task">is idle.</span></section>
+  <div id="transcript"></div>
+  <script src="app.js"></script>
+</body>
+</html>
