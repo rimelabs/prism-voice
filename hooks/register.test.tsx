@@ -530,6 +530,26 @@ test('before the page is open, the band gives its link; on another machine, how 
   }
 })
 
+test('the page link never shrinks: VS Code opens the URL it reads on screen, so a wrapped one is a 404', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  // The fullest band: the longest hint, and a Stop button.
+  bridge.say(view({ voice: 'waiting for page', reach: 'remote', work: 'working', task: 'fix the failing test' }))
+  await clock.settle()
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    const boxes = await ui.findAll({ type: 'Box' })
+    const linkBox = boxes.find(box => box.children.some(child => (child as { type?: string }).type === 'Link'))
+    // A Box that shrinks wraps the URL inside it; one that holds only the link never does.
+    expect(linkBox?.props.flexShrink).toBe(0)
+    expect(linkBox?.children).toHaveLength(1)
+    await ui.unmount()
+  }
+})
+
 test('with voice off, the band draws nothing of its own', async ($, on) => {
   engine(on)
   const clock = mock.clock(on)

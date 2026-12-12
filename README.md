@@ -89,6 +89,12 @@ claude plugin test .          # the plugin's hooks and band
 claude --plugin-dir .         # a session with this checkout loaded
 ```
 
+That session reloads the plugin when `hooks/register.tsx` changes. The reload ends the call: type
+`/prism` again.
+
 `scripts/real_run.py` runs the whole path against a real Prism: it installs the plugin into a
 fresh Claude Code config, speaks to the voice page with synthesized speech, and transcribes
 what Prism says back. Its docstring has the command.
+
+`scripts/check_band_link.py` checks that the band shows the voice page's URL whole on one row at
+several terminal widths, in a real Claude Code. It needs no Prism and sends nothing to the model.
