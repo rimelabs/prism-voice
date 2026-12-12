@@ -22,6 +22,7 @@ function fakeBridge(on: On) {
   const pieces: ChildPiece[] = []
   const closed = deferred<void>()
   let wake: (() => void) | undefined
+  let refusing = false
 
   const push = (piece: ChildPiece) => {
     pieces.push(piece)
@@ -36,6 +37,7 @@ function fakeBridge(on: On) {
     return { value: pieces.shift()! }
   })
   on('process.send', (_, e) => {
+    if (refusing) throw new Error('prism-voice: $.process(uv) aborted')
     for (const line of e.text.split('\n').filter(Boolean)) received.push(JSON.parse(line))
     return { value: undefined }
   })
@@ -52,17 +54,20 @@ function fakeBridge(on: On) {
     say: (command: Line) => push({ stream: 'stdout', text: JSON.stringify(command) + '\n' }),
     /** The child exits on its own. */
     exit: (code: number) => push({ exit: { code, signal: null } }),
+    /** The engine cuts sends off, as it does a stopped turn's last ones. */
+    refuseSends: () => (refusing = true),
     of: (type: string) => received.filter(line => line.type === type),
   }
 }
 
 /** The engine pieces every test needs: the session, the command, and the transcript. */
 function engine(on: On) {
-  const shown = { transcript: [] as string[] }
+  const shown = { transcript: [] as string[], debug: [] as string[] }
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: { command: 'prism' } }))
   on('ui.log', (_, e) => {
-    if (e.to !== 'debug') shown.transcript.push(e.text)
+    if (e.to === 'debug') shown.debug.push(e.text)
+    else shown.transcript.push(e.text)
     return { value: undefined }
   })
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data/prism-voice' } }))
@@ -229,6 +234,22 @@ test('session state goes to the bridge', async ($, on) => {
   await clock.settle()
 
   expect(bridge.of('state')).toEqual([{ type: 'state', status: 'waiting', waiting_for: 'permission prompt' }])
+})
+
+test('a send the engine cuts off, as it does when a turn is stopped, stays out of the transcript', async ($, on) => {
+  const shown = engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('session.state', (_, e) => ({ status: e.status }))
+  await startVoice($, clock)
+
+  bridge.refuseSends()
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+
+  // A bridge that is really gone says so when it exits; a lost line is only worth the debug log.
+  expect(shown.transcript).toEqual([])
+  expect(shown.debug.some(line => line.includes('could not reach the bridge'))).toBe(true)
 })
 
 test('/prism off closes the bridge at once: nothing is sent after, and /prism starts a new one', async ($, on) => {
@@ -455,7 +476,7 @@ test('after a reload, a band the old copy stored is not shown: its bridge is gon
   on('state.set', (_, e) => {
     band = e.value
     version += 1
-    return { value: { version } }
+    return { value: { isSet: true, version } }
   })
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
 

@@ -278,11 +278,13 @@ async function carryOut($: Engine, running: Bridge, line: string): Promise<void>
   }
 }
 
+// A send fails when the engine cuts it off, as it does a stopped turn's last ones. A bridge that
+// is really gone says so when it exits (relay), so a lost line only goes to the debug log.
 async function send($: Engine, event: SessionEvent): Promise<void> {
   const running = bridge
   if (running === undefined) return
   await $.process.send({ token: running.child, text: JSON.stringify(event) + '\n' }).catch(error =>
-    $.ui.log(`prism-voice: could not reach the bridge: ${error}`),
+    $.ui.log(`prism-voice: could not reach the bridge: ${error}`, { to: 'debug' }),
   )
 }
 
