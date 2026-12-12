@@ -79,10 +79,19 @@ class Delivery(Enum):
 
 
 class StoppedBy(Enum):
-    """Who stopped Claude Code's work, which decides what tells the user: once, either way."""
+    """Who stopped Claude Code's work. That decides what tells the user (once, either way) and
+    what tells Claude Code, whose abort leaves no mark in its conversation."""
 
-    PRISM = "Prism's stop tool: Prism's reply to the tool's output tells the user"
-    BAND = "the band's Stop: the stopped request's delegation answer tells the user"
+    PRISM = ("Prism's stop tool: its reply tells the user; the user's words to Prism open the "
+             "next voice request")
+    BAND = ("the band's Stop: the stopped request's delegation answer tells the user; a note "
+            "on the next prompt tells Claude Code")
+
+    def note_for_next_prompt(self, task: Task) -> str:
+        if self is StoppedBy.PRISM:
+            return ""  # "Stop, never mind that" already goes with the next voice request.
+        return (f"The user pressed Stop on this request before it finished: {task.label()}. "
+                "Don't pick it up again unless they ask.")
 
 
 @dataclass(eq=False)
@@ -273,7 +282,8 @@ class Desk:
             self.board.drop(task.id)
             self._settle_stopped(task, by)
         if running is not None and running.turn is not None:
-            self.plugin.send(wire.Abort(turn=running.turn))
+            self.plugin.send(wire.Abort(turn=running.turn,
+                                        note_for_next_prompt=by.note_for_next_prompt(running)))
             self._settle_stopped(running, by)
         self.log("desk", "stop", running=running and running.id, dropped=[t.id for t in dropped])
         tail = (f" Dropped {len(dropped)} waiting request{'s' if len(dropped) != 1 else ''}."
