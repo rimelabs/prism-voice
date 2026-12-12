@@ -1,0 +1,5 @@
+{
+  "name": "prism-voice",
+  "owner": { "name": "Rime" },
+  "plugins": [{ "name": "prism-voice", "source": "./" }]
+}

@@ -1,0 +1,35 @@
+{
+  "name": "prism-voice",
+  "version": "0.1.0",
+  "description": "Talk to your Claude Code session: Rime's Prism chats with you and hands the work to Claude Code.",
+  "userConfig": {
+    "rime_api_key": {
+      "type": "string",
+      "title": "Rime API key",
+      "description": "Your Rime API key, for Prism. Not needed for a Prism running on this machine.",
+      "sensitive": true
+    },
+    "prism_url": {
+      "type": "string",
+      "title": "Prism URL",
+      "description": "Prism's /v1/realtime WebSocket URL; empty for Rime's hosted Prism.",
+      "default": ""
+    },
+    "delegation": {
+      "type": "string",
+      "title": "Delegation",
+      "description": "client: Prism's client delegation. tool: an ordinary tool call, for a Prism without client delegation.",
+      "options": [
+        "client",
+        "tool"
+      ],
+      "default": "client"
+    },
+    "voice": {
+      "type": "string",
+      "title": "Voice",
+      "description": "A Prism voice; empty for Prism's default.",
+      "default": ""
+    }
+  }
+}

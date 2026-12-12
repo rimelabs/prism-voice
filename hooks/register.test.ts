@@ -1,0 +1,320 @@
+import type { ChildOpenArgs, ChildPiece, On, PromptSubmitInput } from 'claude-code'
+import { expect, mock, test, type Engine, type MockClock } from 'claude-code/testing'
+
+// Nothing sits beneath the plugin: the hooks here stand for the engine and for the bridge
+// child. A call on `$` is answered `{ value }`; an event by its own result.
+
+type Line = Record<string, unknown>
+
+/** A promise the test settles by hand. */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(settle => (resolve = settle))
+  return { promise, resolve }
+}
+
+/** The bridge child: what the plugin opened and sent, and the lines it reads back. */
+function fakeBridge(on: On) {
+  const opened: ChildOpenArgs[] = []
+  const received: Line[] = []
+  const pieces: ChildPiece[] = []
+  const closed = deferred<void>()
+  let wake: (() => void) | undefined
+
+  const push = (piece: ChildPiece) => {
+    pieces.push(piece)
+    wake?.()
+  }
+  on('process.open', (_, e) => {
+    opened.push(e)
+    return { value: { pid: 4242 } }
+  })
+  on('process.read', async () => {
+    while (pieces.length === 0) await new Promise<void>(woken => (wake = woken))
+    return { value: pieces.shift()! }
+  })
+  on('process.send', (_, e) => {
+    for (const line of e.text.split('\n').filter(Boolean)) received.push(JSON.parse(line))
+    return { value: undefined }
+  })
+  on('process.close', () => {
+    closed.resolve()
+    return { value: undefined }
+  })
+
+  return {
+    opened,
+    received,
+    closed: closed.promise,
+    /** The bridge writes one command line to its stdout. */
+    say: (command: Line) => push({ stream: 'stdout', text: JSON.stringify(command) + '\n' }),
+    /** The child exits on its own. */
+    exit: (code: number) => push({ exit: { code, signal: null } }),
+    of: (type: string) => received.filter(line => line.type === type),
+  }
+}
+
+/** The engine pieces every test needs: the session, the command, and a quiet status line. */
+function engine(on: On) {
+  const shown = { status: [] as (string | undefined)[], transcript: [] as string[] }
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'prism' } }))
+  on('ui.status', (_, e) => {
+    shown.status.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.log', (_, e) => {
+    if (e.to !== 'debug') shown.transcript.push(e.text)
+    return { value: undefined }
+  })
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data/prism-voice' } }))
+  return shown
+}
+
+/** The person types `/prism <args>` in the terminal. */
+function prism($: Engine, args = '') {
+  return $.command.run({
+    command: 'prism',
+    args,
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 100 },
+  })
+}
+
+async function startVoice($: Engine, clock: MockClock) {
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await prism($)
+  await clock.settle()
+}
+
+const KEY = 'rk-test-0123456789'
+
+test('/prism starts the bridge with the key in its environment, not its argv', { options: { rime_api_key: KEY, delegation: 'tool' } }, async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+
+  await startVoice($, clock)
+
+  expect(bridge.opened.length).toBe(1)
+  const [open] = bridge.opened as [ChildOpenArgs]
+  expect(open.argv.at(-1)).toBe('prism-voice-bridge')
+  expect(open.argv.join(' ')).not.toContain(KEY)
+  expect(open.env?.RIME_API_KEY).toBe(KEY)
+  expect(open.env?.PRISM_VOICE_DELEGATION).toBe('tool')
+  expect(open.env?.PRISM_VOICE_LOG_DIR).toBe('/data/prism-voice/logs')
+})
+
+test('a submit line becomes the user\'s prompt, and its turn is named for the task', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const submitted = deferred<PromptSubmitInput>()
+  on('prompt.submit', (_, e) => {
+    submitted.resolve(e)
+    return { text: e.text, origin: e.origin }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await startVoice($, clock)
+
+  bridge.say({ type: 'submit', task: 't1', text: 'Fix the failing test' })
+  const prompt = await submitted.promise
+  expect(prompt.text).toBe('Fix the failing test')
+  expect(prompt.origin).toEqual({ kind: 'plugin', name: 'prism-voice', asUser: true })
+
+  await $.turn.start({ text: 'Fix the failing test', turnId: 'turn-1' })
+  await clock.settle()
+  expect(bridge.of('turn.started')).toEqual([{ type: 'turn.started', turn: 'turn-1', task: 't1', text: 'Fix the failing test' }])
+  // A plugin's own prompt is not news to Prism: no `typed`.
+  expect(bridge.of('typed')).toEqual([])
+})
+
+test('a typed prompt reaches the bridge as typed, before the engine takes it', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const typedBefore: number[] = []
+  on('prompt.submit', (_, e) => {
+    typedBefore.push(bridge.of('typed').length)
+    return { text: e.text, origin: e.origin }
+  })
+  await startVoice($, clock)
+
+  await $.prompt.submit({ text: 'rename foo to bar', origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: '/prism', origin: { kind: 'composer' }, wait: false, command: { name: 'prism', args: '' } })
+  await $.prompt.submit({ text: 'Fix the test', origin: { kind: 'plugin', name: 'prism-voice' }, wait: false })
+  await $.prompt.submit({ text: 'Background task done', origin: { kind: 'task-notification' }, wait: false })
+  await clock.settle()
+
+  expect(bridge.of('typed')).toEqual([{ type: 'typed', text: 'rename foo to bar' }])
+  // The turn of a typed prompt starts after the engine took it; the bridge must know first.
+  expect(typedBefore[0]).toBe(1)
+})
+
+test('only main-loop turns reach the bridge', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  await startVoice($, clock)
+
+  await $.turn.start({ text: 'look around', turnId: 'sub-1', agentId: 'agent-7' })
+  await $.turn.complete({ answer: 'found it', durationMs: 5, isAborted: false, turnId: 'sub-1', agentId: 'agent-7', reason: 'answer' })
+  await $.turn.start({ text: 'ship it', turnId: 'turn-2' })
+  await $.turn.complete({ answer: 'Shipped.', durationMs: 9, isAborted: false, turnId: 'turn-2', reason: 'answer' })
+  await clock.settle()
+
+  expect(bridge.of('turn.started')).toEqual([{ type: 'turn.started', turn: 'turn-2', task: null, text: 'ship it' }])
+  expect(bridge.of('turn.ended')).toEqual([{ type: 'turn.ended', turn: 'turn-2', answer: 'Shipped.', reason: 'answer' }])
+})
+
+test('an abort line stops that turn', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const aborted = deferred<string>()
+  on('turn.abort', (_, e) => {
+    aborted.resolve(e.turnId)
+    return { value: undefined }
+  })
+  await startVoice($, clock)
+
+  bridge.say({ type: 'abort', turn: 'turn-3' })
+  expect(await aborted.promise).toBe('turn-3')
+})
+
+test('a permission no hook decided is announced to the bridge', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('classic.PermissionRequest', () => ({}))
+  await startVoice($, clock)
+
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'rm -rf build' } })
+  await clock.settle()
+
+  expect(bridge.of('permission')).toEqual([{ type: 'permission', tool: 'Bash', target: 'rm -rf build' }])
+})
+
+test('session state goes to the bridge', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('session.state', (_, e) => ({ status: e.status }))
+  await startVoice($, clock)
+
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.settle()
+
+  expect(bridge.of('state')).toEqual([{ type: 'state', status: 'waiting', waiting_for: 'permission prompt' }])
+})
+
+test('/prism off closes the bridge at once: nothing is sent after, and /prism starts a new one', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('session.state', (_, e) => ({ status: e.status }))
+  await startVoice($, clock)
+
+  await prism($, 'off')
+  await bridge.closed
+  await $.session.state({ status: 'idle' })
+  await prism($)
+  await clock.settle()
+
+  expect(bridge.of('state')).toEqual([])
+  expect(bridge.of('open')).toEqual([])
+  expect(bridge.opened.length).toBe(2)
+})
+
+test('a bridge that exits on its own leaves its last word in the transcript, and /prism starts again', async ($, on) => {
+  const shown = engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+
+  bridge.say({ type: 'status', text: 'prism: no Rime API key. Set it with /config.' })
+  await clock.settle()
+  expect(shown.status.at(-1)).toBe('prism: no Rime API key. Set it with /config.')
+  bridge.exit(2)
+  await clock.settle()
+  await prism($)
+  await clock.settle()
+
+  expect(shown.transcript).toContain('prism: no Rime API key. Set it with /config.')
+  expect(shown.status).toContain('prism: voice stopped; /prism to start it again')
+  expect(bridge.opened.length).toBe(2)
+})
+
+test('/prism again while it runs asks the bridge to show its window', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  bridge.say({ type: 'ready', url: 'http://127.0.0.1:5000/tok/' })
+  await clock.settle()
+
+  await prism($)
+  await clock.settle()
+
+  expect(bridge.opened.length).toBe(1)
+  expect(bridge.of('open')).toEqual([{ type: 'open' }])
+})
+
+test('each main-loop step reaches the bridge with the tools it called and what they touched', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('turn.step', async function* (_, e) {
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: 'Running the tests.',
+      toolUses: [
+        { name: 'Bash', input: { command: 'npm test', description: 'Run tests' } },
+        { name: 'Edit', input: { file_path: '/work/src/app.ts', old_string: 'a', new_string: 'b' } },
+        { name: 'TodoWrite', input: { todos: [] } },
+      ],
+      stopReason: 'tool_use' as const,
+      usage: null,
+    }
+  })
+  await startVoice($, clock)
+
+  for (const input of [
+    { turnId: 'turn-4', index: 0, model: 'm', messageCount: 1 },
+    { turnId: 'sub-4', index: 0, model: 'm', messageCount: 1, agentId: 'agent-2' },
+  ]) {
+    const stream = $.turn.step(input)
+    for await (const _ of stream);
+    await stream.result
+  }
+  await clock.settle()
+
+  expect(bridge.of('turn.step')).toEqual([{
+    type: 'turn.step',
+    turn: 'turn-4',
+    text: 'Running the tests.',
+    tools: [
+      { name: 'Bash', target: 'npm test' },
+      { name: 'Edit', target: '/work/src/app.ts' },
+      { name: 'TodoWrite', target: '' },
+    ],
+  }])
+})
+
+test('a permission a hook already decided, or a subagent\'s, is not announced', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('classic.PermissionRequest', (_, e) =>
+    (e.tool_name === 'Read' ? { decision: { behavior: 'allow' as const } } : {}))
+  await startVoice($, clock)
+
+  await $.classic.PermissionRequest({ tool_name: 'Read', tool_input: { file_path: '/work/a' } })
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'ls' }, agent_id: 'agent-3' })
+  await clock.settle()
+
+  expect(bridge.of('permission')).toEqual([])
+})
