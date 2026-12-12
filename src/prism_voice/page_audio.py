@@ -6,9 +6,11 @@ talk to the browser page, which reports how much of each reply it played.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
@@ -20,7 +22,14 @@ class Display(Protocol):
 
 
 MIC_FORMAT = r.PCMFormat(sample_rate=16000, channels=1)
-MIC_QUEUE_CHUNKS = 100  # About 2 to 4 s of audio; older audio is dropped while Prism reconnects.
+MIC_BYTES_PER_S = 16000 * 2
+# About 5 s of the page's 20 ms chunks: a resumed call's pre-roll and the speech said while it
+# reconnects. Older audio is dropped while Prism reconnects.
+MIC_QUEUE_CHUNKS = 250
+PREROLL_S = 1.0  # Kept while paused, so the words that resume the call reach Prism whole.
+SPEECH_RMS = 600  # About -35 dBFS, as real_run.py's loud().
+SPEECH_WINDOW_S = 0.5
+SPEECH_LOUD_S = 0.2  # This much loud audio within the window is speech, not a click.
 RECEIPT_GRACE_S = 15.0
 INTERRUPT_RECEIPT_S = 2.0
 
@@ -43,6 +52,13 @@ class MicSource:
         self._closed = True
         self._chunks.put_nowait(None)
 
+    def clear(self) -> None:
+        """Drop the audio not yet sent: a paused call sends none of it."""
+        while not self._chunks.empty():
+            if self._chunks.get_nowait() is None:
+                self._chunks.put_nowait(None)
+                return
+
     async def read(self) -> r.AudioChunk | None:
         if self._closed and self._chunks.empty():
             return None
@@ -51,6 +67,44 @@ class MicSource:
             self._chunks.put_nowait(None)  # Every later read sees the end too.
             return None
         return r.AudioChunk(data=pcm, format=MIC_FORMAT)
+
+
+class SpeechGate:
+    """While the call is paused: holds the last PREROLL_S of mic audio and tells when the user
+    starts to speak. Loud means a chunk's RMS over SPEECH_RMS; speech is SPEECH_LOUD_S of loud
+    audio within SPEECH_WINDOW_S."""
+
+    def __init__(self) -> None:
+        self._preroll: deque[bytes] = deque()
+        self._preroll_bytes = 0
+        self._recent: deque[tuple[int, bool]] = deque()  # (bytes, loud) within the window.
+
+    def hears_speech(self, pcm: bytes) -> bool:
+        """Takes one chunk; True once it completes the onset of speech."""
+        self._preroll.append(pcm)
+        self._preroll_bytes += len(pcm)
+        while self._preroll_bytes - len(self._preroll[0]) >= PREROLL_S * MIC_BYTES_PER_S:
+            self._preroll_bytes -= len(self._preroll.popleft())
+        self._recent.append((len(pcm), _rms(pcm) > SPEECH_RMS))
+        while sum(size for size, _ in self._recent) > SPEECH_WINDOW_S * MIC_BYTES_PER_S:
+            self._recent.popleft()
+        loud = sum(size for size, is_loud in self._recent if is_loud)
+        return loud >= SPEECH_LOUD_S * MIC_BYTES_PER_S
+
+    def take_preroll(self) -> list[bytes]:
+        """The audio held, oldest first; the gate starts empty again."""
+        chunks = list(self._preroll)
+        self._preroll.clear()
+        self._preroll_bytes = 0
+        self._recent.clear()
+        return chunks
+
+
+def _rms(pcm: bytes) -> float:
+    samples = array.array("h", pcm[: len(pcm) - len(pcm) % 2])
+    if not samples:
+        return 0.0
+    return (sum(s * s for s in samples) / len(samples)) ** 0.5
 
 
 class BrowserOutput:

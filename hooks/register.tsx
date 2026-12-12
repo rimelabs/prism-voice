@@ -148,7 +148,8 @@ export const register: Register = (on, options) => {
     const shown = await read($, band)
     if (shown === null || e.props.hasSurvey) return next(e)
     const { Box, Button, Link, Text } = $.ui.resolve(e)
-    const isLive = shown.voice === 'listening' || shown.voice === 'speaking'
+    // Paused, the mic still resumes the call, so Mute stays.
+    const showsMute = shown.voice === 'listening' || shown.voice === 'speaking' || shown.voice === 'paused'
     const isWaitingForPage = shown.voice === 'waiting for page'
     const work = workLine(shown)
 
@@ -164,7 +165,7 @@ export const register: Register = (on, options) => {
               <Link href={shown.page} />
             </Box>
           )}
-          {isLive && (
+          {showsMute && (
             <Button
               key="mute"
               label={shown.muted ? 'Unmute' : 'Mute'}
@@ -193,6 +194,8 @@ function voiceLine(shown: PrismVoiceBand): string {
     case 'listening':
     case 'speaking':
       return `Prism: ${shown.voice}${shown.muted ? ' (mic muted)' : ''}`
+    case 'paused':
+      return shown.muted ? 'Prism: paused (mic muted; unmute and speak to resume)' : 'Prism: paused, speak to resume'
     case 'closed':
       return `Prism: ${shown.notice}`
     case 'stopped':
@@ -222,6 +225,7 @@ async function startBridge($: Engine, options: PluginOptions): Promise<void> {
     PRISM_VOICE_DELEGATION: String(options.delegation ?? 'client'),
     PRISM_VOICE_VOICE: String(options.voice ?? ''),
     PRISM_VOICE_PORT: String(options.port ?? DEFAULT_PORT),
+    PRISM_VOICE_PROGRESS_LINES: String(options.progress_lines ?? true),
   }
   // The key travels in the environment only: argv is visible to every user of the machine.
   const key = String(options.rime_api_key ?? '').trim()

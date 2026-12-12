@@ -11,9 +11,11 @@
 
 The Desk outlives calls: a task can run while the page is closed, and its result is announced
 on the next call. A VoiceCall carries the page's audio, routes Prism's events to the
-UserLines, the Announcer and the tool rounds, and reconnects when Prism closes an idle
-conversation. It answers the call's own tools, end_call and set_voice; the Desk answers those
-about Claude Code. An ended call ends voice for the session: the bridge exits.
+UserLines, the Announcer, the Recap and the tool rounds, and owns the call's link to Prism
+(Link): it keeps the conversation open while work runs, pauses it when nothing runs, and
+resumes it on speech, a typed prompt or a notice to say. It answers the call's own tools,
+end_call and set_voice; the Desk answers those about Claude Code. An ended call ends voice for
+the session: the bridge exits.
 """
 
 from __future__ import annotations
@@ -41,8 +43,10 @@ from .instructions import (
     prism_instructions,
     prism_tools,
 )
-from .page_audio import BrowserPlayback, MicSource
+from .page_audio import BrowserPlayback, MicSource, SpeechGate
 from .prism_socket import DelegatingSocket, UserLines, connect_with_delegation
+from .progress import ProgressReports
+from .recap import Recap
 from .spoken import spoken
 from .tasks import Origin, PermissionWaiting, Task, TaskBoard, TaskState
 from .view import Panel
@@ -60,6 +64,7 @@ END_CONFIRM_S = 30.0  # How long a yes to "end the call anyway?" counts.
 GOODBYE_CAP_S = 10.0  # The call closes this long after end_call at the latest.
 ENDED_NOTICE = "You ended the call."
 ENDED_PAGE_NOTICE = "You ended the call. Run /prism in Claude Code to talk again."
+PAUSED_NOTICE = "Paused while nothing runs. Speak to resume."
 
 
 @dataclass(frozen=True)
@@ -75,6 +80,13 @@ class CallSettings:
     # delegated request reaches Claude Code this much later.
     follow_on_s: float = 1.5
     quiet_s: float = 1.0  # How long Prism must be quiet before an announcement.
+    # Prism closes a conversation after 300 s of nothing but mic audio; a note before that keeps
+    # it open while work runs.
+    keepalive_s: float = 240.0
+    # A spoken progress line after this long with nobody speaking, while a voice request runs
+    # past its Partial answer. None: no progress lines.
+    progress_line_every_s: float | None = 300.0
+    progress_check_s: float = 1.0  # How often a keepalive note or a progress line is checked.
     log_dir: Path = Path("logs")
 
     def __post_init__(self) -> None:
@@ -138,16 +150,29 @@ class VoiceRequest:
     deadline: asyncio.TimerHandle | None = field(default=None, repr=False)
 
 
+def _nobody(reason: str) -> None:
+    return None
+
+
 class Desk:
     """Decides what Prism and the plugin hear about Claude Code's work. One per bridge."""
 
-    def __init__(self, settings: CallSettings, plugin: PluginLink, log: Callable[..., None]):
+    def __init__(self, settings: CallSettings, plugin: PluginLink, log: Callable[..., None],
+                 clock: Callable[[], float] = time.monotonic):
         self.settings = settings
         self.plugin = plugin
         self.log = log
-        self.board = TaskBoard()
+        self._clock = clock
+        self.board = TaskBoard(clock)
         self.user_lines = UserLines()
-        self.announcer = Announcer(settings.quiet_s, log)
+        self.announcer = Announcer(settings.quiet_s, log, clock,
+                                   on_queued=lambda: self._call_wanted("a notice to say"))
+        self.recap = Recap()
+        self.progress = ProgressReports(
+            self.board, self.announcer, keepalive_s=settings.keepalive_s,
+            progress_line_every_s=settings.progress_line_every_s,
+            work_needs_call=self.work_needs_call,
+            result_announced_later=self._result_announced_later)
         self.panel = Panel(plugin)
         self._requests: dict[str, VoiceRequest] = {}  # By task id.
         self._work: set[asyncio.Task[Any]] = set()
@@ -158,6 +183,22 @@ class Desk:
         self.ending = Ending.ON
         self._confirm_until = 0.0
         self.ended = asyncio.Event()  # Set with Ending.ENDED: the bridge exits.
+        # The open call's way to resume when it is paused; set while a call runs.
+        self._call_wanted: Callable[[str], None] = _nobody
+
+    def on_call_wanted(self, listener: Callable[[str], None] | None) -> None:
+        """Who to tell when something needs Prism: a typed prompt or a notice to say."""
+        self._call_wanted = listener or _nobody
+
+    def work_needs_call(self) -> bool:
+        """Whether a Prism conversation must stay open: a task runs, voice requests wait, or a
+        notice waits to be said."""
+        return (self.board.running() is not None or bool(self.board.queued_voice())
+                or self.announcer.has_pending())
+
+    def _result_announced_later(self, task: Task) -> bool:
+        request = self._requests.get(task.id)
+        return request is not None and request.delivery is Delivery.ANNOUNCE
 
     # --- What Prism is offered -----------------------------------------------------------
     @property
@@ -178,7 +219,9 @@ class Desk:
         if isinstance(event, wire.Typed):
             self._offered = None  # The user went to the terminal.
             self.board.typed(event.text)
+            self.recap.user_typed(event.text)
             self.announcer.note(f'The user typed to Claude Code in the terminal: "{event.text}"')
+            self._call_wanted("a typed prompt")
         elif isinstance(event, wire.TurnStarted):
             task = self.board.turn_started(event)
             if task is not None and task.state is TaskState.DROPPED:
@@ -205,8 +248,11 @@ class Desk:
 
     def _finished(self, task: Task) -> None:
         if task.origin is Origin.TYPED:
+            self.recap.result(_typed_result(task))
             self.announcer.note(_typed_result(task))
             return
+        if task.origin is Origin.VOICE:
+            self.recap.result(_voice_result(task))
         request = self._requests.get(task.id)
         if request is None:
             return
@@ -222,7 +268,7 @@ class Desk:
         no word from the user. A typed request's suggestion is in the terminal already."""
         last = self.board.latest()
         if (last is None or last.origin is not Origin.VOICE or last.state is not TaskState.DONE
-                or time.monotonic() - (last.ended_at or 0.0) > SUGGESTION_FRESH_S):
+                or self._clock() - (last.ended_at or 0.0) > SUGGESTION_FRESH_S):
             return
         heard = self.user_lines.heard
 
@@ -363,7 +409,7 @@ class Desk:
         """end_call's answer. While Claude Code works, "let's stop here" could mean the work, so
         the first end_call only has Prism ask; a second one soon after ends the call."""
         working = self.board.running() or next(iter(self.board.queued_voice()), None)
-        now = time.monotonic()
+        now = self._clock()
         confirmed = self.ending is Ending.CONFIRMING and now <= self._confirm_until
         if working is not None and not confirmed:
             self.ending = Ending.CONFIRMING
@@ -475,6 +521,30 @@ class Greeting(Enum):
     SENT = "sent; a renewed conversation goes on without one"
 
 
+class Link(Enum):
+    """The call's link to Prism. VoiceCall._prism_loop moves it, except PAUSED → CONNECTING,
+    which VoiceCall._resume makes when speech, a typed prompt or a notice needs Prism.
+
+        CONNECTING ──connected──► LIVE
+        LIVE ──Prism closes it idle, work running or a notice due──► CONNECTING
+        LIVE ──Prism closes it idle, nothing running, nothing to say──► PAUSED
+        PAUSED ──speech, a typed prompt, a notice to say──► CONNECTING
+        CONNECTING, LIVE ──key refused, or 5 failed connects──► CLOSED
+
+    The page leaving, or the user ending the call (end_call), ends the loop from any state: an
+    idle close then neither reconnects nor pauses, and nothing resumes it.
+    """
+
+    CONNECTING = "opening a Prism conversation"
+    LIVE = "a Prism conversation is open"
+    PAUSED = "no conversation, so no Prism slot held; the mic is watched for speech"
+    CLOSED = "Prism refused or kept failing; the call is over"
+
+
+_SHOWN_AS = {Link.CONNECTING: wire.Voice.CONNECTING, Link.LIVE: wire.Voice.LISTENING,
+             Link.PAUSED: wire.Voice.PAUSED, Link.CLOSED: wire.Voice.CLOSED}
+
+
 class ToolRounds:
     """Answers each client tool call as it arrives; continues the reply once its round ends."""
 
@@ -559,18 +629,24 @@ class VoiceCall:
         self._session: r.RealtimeSession | None = None
         self._rounds: ToolRounds | None = None
         self._greeting = Greeting.UNHEARD
+        self._link = Link.CONNECTING
+        self._speech = SpeechGate()  # Fed only while PAUSED.
+        self._resumed = asyncio.Event()
         self._ending = False
         self._side: set[asyncio.Task[Any]] = set()
         self._goodbye: Goodbye | None = None  # Set by an accepted end_call.
 
     async def run(self) -> None:
-        self._state(wire.Voice.CONNECTING)
+        self._enter(Link.CONNECTING)
+        self.desk.on_call_wanted(self._resume)
         prism = asyncio.create_task(self._prism_loop())
         reading = asyncio.create_task(self._read_page())
         try:
             await asyncio.wait({prism, reading}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             self._ending = True
+            self.desk.on_call_wanted(None)
+            self._resumed.set()  # A paused loop ends.
             self.mic.close()  # Lets run_conversation close Prism cleanly.
             try:
                 async with asyncio.timeout(5):
@@ -592,7 +668,11 @@ class VoiceCall:
                 return
             if isinstance(message, bytes):
                 # Muted, Prism still hears time pass: silence keeps its turn detection going.
-                self.mic.push(bytes(len(message)) if self.desk.panel.muted else message)
+                chunk = bytes(len(message)) if self.desk.panel.muted else message
+                if self._link is not Link.PAUSED:
+                    self.mic.push(chunk)
+                elif self._speech.hears_speech(chunk):
+                    self._resume("speech")
                 continue
             kind = message.get("type")
             if kind == "can_play":
@@ -619,6 +699,10 @@ class VoiceCall:
     async def _prism_loop(self) -> None:
         failures = 0
         while True:
+            if self._link is Link.PAUSED:
+                await self._resumed.wait()
+                if self._ending:
+                    return
             try:
                 async with connect_with_delegation(
                     self.rime,
@@ -635,27 +719,36 @@ class VoiceCall:
                     failures = 0
                     self._session = session
                     self._rounds = ToolRounds(session, self._answer_tool, self.log)
-                    self.desk.announcer.attach(session)
                     self.log("prism", "connected", session=session.info.session_id)
-                    self._state(wire.Voice.LISTENING)
+                    self._enter(Link.LIVE)
+                    # The recap goes first: before any announcement, the greeting, or the
+                    # words that resumed the call.
+                    await self._replay_recap(session)
+                    self.desk.announcer.attach(session)
                     self._greet_if_due()
+                    self._spawn(self._check_progress(session))
                     await r.run_conversation(session, source=self.mic, playback=self.playback,
                                              on_event=self._on_event)
                     return
-            except r.RealtimeIdleTimeout:
-                self.log("prism", "closed", reason="idle")
-                self._state(wire.Voice.CONNECTING)
+            except r.RealtimeIdleTimeout as idle:
+                self.log("prism", "closed", reason="idle", idle_timeout_s=idle.idle_timeout_s)
+                if self._closing():
+                    return
+                if self.desk.work_needs_call():
+                    self._enter(Link.CONNECTING)
+                else:
+                    self._pause()
             except RimeAuthenticationError as error:
                 self.log("prism", "auth.refused", error=str(error))
-                self._state(wire.Voice.CLOSED, "Prism refused the Rime API key.")
+                self._enter(Link.CLOSED, "Prism refused the Rime API key.")
                 return
             except (RimeError, OSError) as error:
                 failures += 1
                 self.log("prism", "connection.failed", attempt=failures, error=repr(error))
                 if failures >= MAX_CONNECT_FAILURES:
-                    self._state(wire.Voice.CLOSED, f"Prism connection failed: {error}")
+                    self._enter(Link.CLOSED, f"Prism connection failed: {error}")
                     return
-                self._state(wire.Voice.CONNECTING)
+                self._enter(Link.CONNECTING)
                 await asyncio.sleep(min(2.0**failures, 15.0))
             finally:
                 self.desk.announcer.detach()
@@ -714,10 +807,51 @@ class VoiceCall:
         return (f"Done: from now on you speak as {info.voice} at speed {info.speed}. Say one "
                 "short line in the new voice.")
 
-    def _state(self, voice: wire.Voice, notice: str = "") -> None:
-        """The call's state, on the page and in Claude Code's band."""
+    def _pause(self) -> None:
+        """LIVE → PAUSED: no conversation until _resume. Mic audio is watched, not sent."""
+        self.mic.clear()
+        self._speech = SpeechGate()
+        self._resumed.clear()
+        self.log("call", "paused")
+        self._enter(Link.PAUSED, PAUSED_NOTICE)
+
+    def _resume(self, reason: str) -> None:
+        """PAUSED → CONNECTING. The second of audio before it goes to Prism first, so the words
+        that resumed the call reach it whole."""
+        if self._link is not Link.PAUSED or self._closing():
+            return
+        for chunk in self._speech.take_preroll():
+            self.mic.push(chunk)
+        self.log("call", "resumed", reason=reason)
+        self._enter(Link.CONNECTING)
+        self._resumed.set()
+
+    def _closing(self) -> bool:
+        """The page left, or the user ended the call (end_call): no new conversation."""
+        return self._ending or self.desk.ending in (Ending.GOODBYE, Ending.ENDED)
+
+    def _enter(self, link: Link, notice: str = "") -> None:
+        """The call's link, on the page and in Claude Code's band."""
+        self._link = link
+        voice = _SHOWN_AS[link]
         self.page.show({"type": "status", "state": voice.value, "detail": notice})
         self.desk.panel.call(voice, notice)
+
+    async def _replay_recap(self, session: r.RealtimeSession) -> None:
+        note = self.desk.recap.note()
+        if not note:
+            return
+        try:
+            await session.create_item(r.HistoryMessage(role="system", text=note))
+            self.log("prism", "recap.replayed", note=note)
+        except (RimeError, r.RealtimeAdmissionTimeout) as error:
+            self.log("prism", "recap.failed", error=repr(error))
+
+    async def _check_progress(self, session: r.RealtimeSession) -> None:
+        """Keepalive notes and progress lines, for as long as this conversation is open."""
+        while self._session is session:
+            self.desk.progress.check()
+            await asyncio.sleep(self.settings.progress_check_s)
 
     def _on_delegation(self, socket: DelegatingSocket, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -738,11 +872,13 @@ class VoiceCall:
         elif isinstance(p, r.TranscriptFinal):
             announcer.user_finished(p.item_id)
             user_lines.user_transcribed(p.item_id, p.text)
+            self.desk.recap.user_said(p.text)
             self.log("prism", "user.transcript", item=p.item_id, text=p.text)
         elif isinstance(p, r.TranscriptFailed):
             announcer.user_finished(p.item_id)
             user_lines.user_transcribed(p.item_id, None)
         elif isinstance(p, r.TextDone):
+            self.desk.recap.prism_said(p.text)
             self.log("prism", "assistant.text", text=p.text)
         elif isinstance(p, r.ResponseStarted):
             announcer.reply_started(p.response.response_id)

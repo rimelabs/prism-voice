@@ -196,7 +196,14 @@ class TaskBoard:
             result = spoken(last.answer or "", STATUS_ANSWER_CHARS) or "no answer"
             return (f"Claude Code is idle. Its last task, {last.label()}, ended "
                     f"{last.state.value}: {result}" + tail)
-        seconds = int(self._clock() - (running.started_at or self._clock()))
         steps = f" Latest: {'; '.join(running.steps)}." if running.steps else ""
-        return (f"Claude Code is working on {running.label()}, for {seconds} seconds so far."
-                f"{steps}" + tail)
+        return (f"Claude Code is working on {running.label()}, for {self._running_for(running)} "
+                f"so far.{steps}" + tail)
+
+    def _running_for(self, task: Task) -> str:
+        """How long a running task has run, as Prism would say it."""
+        now = self._clock()
+        seconds = int(now - (task.started_at if task.started_at is not None else now))
+        if seconds < 120:
+            return f"{seconds} seconds"
+        return f"{round(seconds / 60)} minutes"
