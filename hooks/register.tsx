@@ -139,19 +139,20 @@ export const register: Register = (on, options) => {
     if (shown === null || e.props.hasSurvey) return next(e)
     const { Box, Button, Link, Text } = $.ui.resolve(e)
     const isLive = shown.voice === 'listening' || shown.voice === 'speaking'
+    const isWaitingForPage = shown.voice === 'waiting for page'
     const work = workLine(shown)
 
+    // VS Code's terminal opens the URL it reads on screen, not the hyperlink under it, so a URL
+    // wrapped across two rows opens its first half: a 404. The link's Box never shrinks, and
+    // the page's hint gets the row below, where it can wrap.
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" gap={1}>
-          {shown.voice === 'waiting for page' ? (
-            <Box flexDirection="row" gap={1}>
-              <Text>Prism: open</Text>
+          <Text>{voiceLine(shown)}</Text>
+          {isWaitingForPage && (
+            <Box flexShrink={0}>
               <Link href={shown.page} />
-              <Text>{pageHint(shown)}</Text>
             </Box>
-          ) : (
-            <Text>{voiceLine(shown)}</Text>
           )}
           {isLive && (
             <Button
@@ -165,16 +166,18 @@ export const register: Register = (on, options) => {
           )}
           {work !== undefined && <Button key="stop" label="Stop" onPress={() => send($, { type: 'stop' })} />}
         </Box>
+        {isWaitingForPage && <Text>{pageHint(shown)}</Text>}
         {work !== undefined && <Text>{work}</Text>}
       </Box>
     )
   })
 }
 
+/** The call's line; waiting for the page, the link follows it. */
 function voiceLine(shown: PrismVoiceBand): string {
   switch (shown.voice) {
     case 'waiting for page':
-      return `Prism: open ${shown.page}`
+      return 'Prism: open'
     case 'connecting':
       return 'Prism: connecting…'
     case 'listening':
@@ -187,7 +190,7 @@ function voiceLine(shown: PrismVoiceBand): string {
   }
 }
 
-/** What follows the page's link: where to open it. */
+/** The row under the page's link: where to open it. */
 function pageHint(shown: PrismVoiceBand): string {
   if (shown.reach === 'window') return 'if its window did not open.'
   if (shown.reach === 'link') return 'to talk.'
