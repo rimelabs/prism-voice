@@ -1,4 +1,4 @@
-"""Prism's client delegation under the Rime Python SDK, and the conversation a request is cut from.
+"""Prism's client delegation under the Rime Python SDK, and the user's words a request is cut from.
 
 The SDK (0.1.0a33) has no delegation yet. DelegatingSocket wraps the SDK's WebSocket: it puts
 `delegation` in the first session.update, hands session.delegation.* events to a listener, and
@@ -15,7 +15,6 @@ import contextvars
 import itertools
 import json
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
 from typing import Any
 
 from rimelabs_sdk import Rime
@@ -23,7 +22,7 @@ from rimelabs_sdk import realtime as r
 from rimelabs_sdk.realtime import _client as sdk_client
 
 ACK_WAIT_S = 10.0
-# A request is cut from at most this many lines: a long chat before it is small talk.
+# A request is cut from at most this many of the user's lines: more before it is small talk.
 REQUEST_LINES = 8
 
 # Called with the socket that carried the event, which is the one to answer on.
@@ -139,29 +138,23 @@ async def connect_with_delegation(
             _opening.reset(token)
 
 
-# --- The conversation a voice request is cut from ----------------------------------------------
+# --- The user's words a voice request is cut from ---------------------------------------------
 
 
-@dataclass(frozen=True)
-class Line:
-    role: str  # "user" or "agent"
-    text: str
+class UserLines:
+    """What the user said, transcribed, in order. A request takes the lines said since the last
+    request; a stop or a progress check sets its own words aside, as they are no part of the
+    next request. Prism's own lines are left out: Claude Code gets the user's words.
 
-
-class Conversation:
-    """What was said, in order. Each request takes the lines since the previous request."""
+    A delegation or a tool call can come before the transcript of the turn that caused it, so
+    both wait for transcripts first, up to transcript_wait_s."""
 
     def __init__(self) -> None:
-        self._lines: list[Line] = []
+        self._lines: list[str] = []
         self._taken = 0
         # User turns that have started but have no transcript yet.
         self._untranscribed: set[str] = set()
         self._changed = asyncio.Event()
-
-    def add(self, role: str, text: str) -> None:
-        if text.strip():
-            self._lines.append(Line("user" if role == "user" else "agent", text.strip()))
-            self._changed.set()
 
     def user_started(self, item_id: str) -> None:
         self._untranscribed.add(item_id)
@@ -169,37 +162,32 @@ class Conversation:
     def user_transcribed(self, item_id: str, text: str | None) -> None:
         """A turn's transcript, or None when it could not be transcribed."""
         self._untranscribed.discard(item_id)
-        self.add("user", text or "")
+        if text and text.strip():
+            self._lines.append(text.strip())
         self._changed.set()
 
-    async def wait_for_transcripts(self, timeout_s: float) -> None:
-        """Until every turn the user started is transcribed, and one is new since the last
-        take. A delegation can come before the transcript of the turn that caused it."""
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(timeout_s):
-                while self._untranscribed or not any(
-                    line.role == "user" for line in self._lines[self._taken:]
-                ):
-                    self._changed.clear()
-                    await self._changed.wait()
-
-    def take_request(self) -> str:
-        """The request for Claude Code, in the user's own words: the user's lines since the
-        last request, or, with Prism's questions between them, a short transcript."""
+    async def take(self, transcript_wait_s: float) -> str:
+        """The user's lines since the last take, at most the last REQUEST_LINES, one a line.
+        Waits until every turn is transcribed and one line is new: the request's own words."""
+        await self._wait_until(
+            lambda: not self._untranscribed and len(self._lines) > self._taken, transcript_wait_s)
         new = self._lines[self._taken:]
         self._taken = len(self._lines)
-        # A turn that never gets a transcript must not hold up every later request.
+        # A turn that never gets a transcript must not hold up every later take.
         self._untranscribed.clear()
-        # Prism's lines before the user's first and after the user's last (a hand-off line, a
-        # greeting) say nothing about the request.
-        users = [i for i, line in enumerate(new) if line.role == "user"]
-        if not users:
-            return ""
-        lines = new[users[0]:users[-1] + 1][-REQUEST_LINES:]
-        while lines[0].role != "user":
-            lines = lines[1:]
-        if all(line.role == "user" for line in lines):
-            return "\n".join(line.text for line in lines)
-        said = [f"{'Me' if line.role == 'user' else 'Voice assistant'}: {line.text}"
-                for line in lines]
-        return "\n".join(["From our voice conversation:", *said])
+        return "\n".join(new[-REQUEST_LINES:])
+
+    async def set_aside(self, transcript_wait_s: float) -> None:
+        """Drop the lines said so far from the next take. Waits only for the turns already
+        started, which hold the words that asked; it must not swallow the next request."""
+        started = set(self._untranscribed)
+        await self._wait_until(lambda: not started & self._untranscribed, transcript_wait_s)
+        self._taken = len(self._lines)
+        self._untranscribed -= started
+
+    async def _wait_until(self, done: Callable[[], bool], timeout_s: float) -> None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(timeout_s):
+                while not done():
+                    self._changed.clear()
+                    await self._changed.wait()
