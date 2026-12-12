@@ -163,7 +163,8 @@ class Desk:
         self.announcer.announce(
             f"Claude Code is waiting for the user's OK in the terminal to {change.words}.",
             f"Tell the user in one short sentence that Claude Code is waiting for their OK in "
-            f"the terminal to {change.words}. You can't approve it for them.")
+            f"the terminal to {change.words}. You can't approve it for them.",
+            still_due=lambda: self.board.permission is change)
 
     # --- Requests in -----------------------------------------------------------------------
     def on_delegation_created(self, delegation_id: str, socket: DelegatingSocket) -> None:

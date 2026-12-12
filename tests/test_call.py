@@ -7,6 +7,7 @@ what the other side receives: the commands the plugin reads, the events Prism re
 import asyncio
 import json
 
+import pytest
 from conftest import running_call
 
 from prism_voice import wire
@@ -153,14 +154,33 @@ async def test_a_permission_prompt_without_a_delegation_is_announced(monkeypatch
     async with running_call(monkeypatch, tmp_path) as call:
         call.desk.on_plugin_event(wire.Typed("delete the logs"))
         call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None, text="delete the logs"))
-        call.desk.on_plugin_event(wire.Permission(tool="Bash", target="rm logs/*.log"))
+        call.desk.on_plugin_event(wire.Permission(tool="Bash", target="make clean"))
         call.desk.on_plugin_event(wire.SessionState("waiting", "permission prompt"))
         await call.prism.until(lambda: call.prism.proactive_replies())
         request = call.prism.proactive_replies()[0]
         instruction = request["response"]["prism_instruction"]
-        assert "waiting for their OK in the terminal to run rm logs/*.log" in instruction
-        assert any("waiting for the user's OK in the terminal to run rm logs/*.log" in note
+        assert "waiting for their OK in the terminal to run make clean" in instruction
+        assert any("waiting for the user's OK in the terminal to run make clean" in note
                    for note in call.prism.system_notes())
+
+
+@pytest.mark.parametrize("gone", [
+    wire.SessionState("busy", None),  # Answered in the terminal.
+    wire.TurnEnded(turn="u1", answer="", reason="aborted"),  # Stopped.
+], ids=["answered", "stopped"])
+async def test_a_permission_prompt_gone_before_prism_is_quiet_is_not_announced(
+        monkeypatch, tmp_path, gone):
+    async with running_call(monkeypatch, tmp_path, quiet_s=0.4) as call:
+        call.desk.on_plugin_event(wire.Typed("delete the logs"))
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None, text="delete the logs"))
+        call.prism.user_started("item_talking")  # The user is talking: the announcement waits.
+        call.desk.on_plugin_event(wire.Permission(tool="Bash", target="make clean"))
+        call.desk.on_plugin_event(wire.SessionState("waiting", "permission prompt"))
+        call.desk.on_plugin_event(gone)
+        call.prism.user_said("item_talking", "okay")
+        call.prism.agent_said("resp_okay", "Okay.")
+        await asyncio.sleep(1.0)
+        assert call.prism.proactive_replies() == []
 
 
 async def test_past_the_deadline_partial_now_and_the_result_announced_later(monkeypatch, tmp_path):

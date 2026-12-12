@@ -24,10 +24,17 @@ RETRY_S = 1.0
 ATTEMPTS = 3
 
 
+def _always() -> bool:
+    return True
+
+
 @dataclass(frozen=True)
 class Announcement:
     note: str
     instruction: str
+    # Asked just before Prism says it: whether it is still true. A permission prompt answered
+    # in the terminal, or a task stopped, while Prism was busy is no longer news.
+    still_due: Callable[[], bool] = _always
 
 
 class Announcer:
@@ -90,8 +97,9 @@ class Announcer:
         self._work.add(work)
         work.add_done_callback(self._work.discard)
 
-    def announce(self, note: str, instruction: str) -> None:
-        self._pending.append(Announcement(note, instruction))
+    def announce(self, note: str, instruction: str,
+                 still_due: Callable[[], bool] = _always) -> None:
+        self._pending.append(Announcement(note, instruction, still_due))
         self._log("announcer", "queued", note=note)
 
     async def _send_note(self, session: r.RealtimeSession, text: str) -> None:
@@ -109,6 +117,10 @@ class Announcer:
             if not self._pending or session is None or not self.is_quiet():
                 continue
             announcement = self._pending[0]
+            if not announcement.still_due():
+                self._pending.popleft()
+                self._log("announcer", "dropped", note=announcement.note)
+                continue
             for attempt in range(1, ATTEMPTS + 1):
                 try:
                     async with self._send_lock:
