@@ -17,7 +17,7 @@ import aiohttp
 from aiohttp import web
 from fakes import FakePrism
 
-from prism_voice.__main__ import DEFAULT_PORT, port_from
+from prism_voice.__main__ import DEFAULT_PORT, port_from, settings_from_env
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMAND_TYPES = {"view", "submit", "abort"}
@@ -209,6 +209,15 @@ def test_the_port_is_fixed_unless_set():
     assert port_from({}) == DEFAULT_PORT == 8790
     assert port_from({"PRISM_VOICE_PORT": "9001"}) == 9001
     assert port_from({"PRISM_VOICE_PORT": ""}) == DEFAULT_PORT
+
+
+def test_progress_lines_are_on_unless_the_option_turns_them_off(monkeypatch):
+    monkeypatch.delenv("PRISM_VOICE_PROGRESS_LINES", raising=False)
+    assert settings_from_env().progress_line_every_s == 300.0
+    monkeypatch.setenv("PRISM_VOICE_PROGRESS_LINES", "true")
+    assert settings_from_env().progress_line_every_s == 300.0
+    monkeypatch.setenv("PRISM_VOICE_PROGRESS_LINES", "false")
+    assert settings_from_env().progress_line_every_s is None
 
 
 async def test_on_another_machine_the_view_asks_for_the_link_through_a_forwarded_port(tmp_path):

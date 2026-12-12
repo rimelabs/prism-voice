@@ -48,6 +48,10 @@ Claude Code: working on "add a test for the date parser"
 - "OK, let's stop here" or "bye" ends the call; Claude Code's work goes on. While Claude Code
   works, Prism asks first. `/prism` starts again.
 - `/prism off` ends voice. `/prism` while it runs opens the window again.
+- During a long task, Prism says how it's going every 5 minutes if nobody speaks. The
+  Progress lines option turns that off.
+- When nothing runs for 5 minutes, the call pauses: the band says "paused, speak to resume".
+  Speak, or type a prompt, and it picks up where it left off.
 
 Use headphones: the browser's echo cancellation is all there is.
 
@@ -77,6 +81,7 @@ Set them with `/config` → prism-voice.
 | Prism URL | Rime's hosted Prism | Another Prism, such as one on this machine (no key needed). |
 | Voice | Prism's default | A Prism voice name. |
 | Port | `8790` | The voice page's port. |
+| Progress lines | on | A short spoken update every 5 minutes of silence during a long voice request. |
 
 ## How it works
 
@@ -86,6 +91,20 @@ submits it to your session as your own prompt. The plugin tells the bridge what 
 session: typed prompts, each step, the result, permission prompts. Prism says the result in a
 sentence or two and never reads code aloud. When you type a request yourself, Prism is told the
 result but doesn't say it: you are at the terminal.
+
+Prism closes a conversation after 5 minutes in which it hears nothing but the mic. While work
+runs, the bridge adds a status note every 4 minutes, which keeps the call open. When nothing
+runs, the bridge lets it close and pauses; it opens a new conversation on speech (with the second
+before it, so the first words get through), a typed prompt, or a result to tell. A new
+conversation starts with a note of the last ten lines of the call, so Prism remembers it.
+
+```
+CONNECTING ──connected──► LIVE
+LIVE ──closed idle, work running or a result to tell──► CONNECTING
+LIVE ──closed idle, nothing running──► PAUSED
+PAUSED ──speech, a typed prompt, a result to tell──► CONNECTING
+CONNECTING, LIVE ──key refused, or 5 failed connects──► CLOSED
+```
 
 The page answers only to `localhost`, `127.0.0.1` or `[::1]` and only from its own origin, under
 a random token; another website can't reach it, even by DNS rebinding.

@@ -9,6 +9,7 @@ Settings come from the environment the plugin sets:
   PRISM_VOICE_DELEGATION    client (Prism's client delegation) or tool (an ordinary tool)
   PRISM_VOICE_VOICE         a Prism voice; empty for Prism's default
   PRISM_VOICE_PORT          the voice page's port on 127.0.0.1 (default 8790; 0 for any free one)
+  PRISM_VOICE_PROGRESS_LINES  false for no spoken progress lines during long tasks
   PRISM_VOICE_DATA_DIR      where logs and the app window's browser profile go
   PRISM_VOICE_LOG_DIR       where the JSONL event log goes, if not under the data folder
   PRISM_VOICE_NO_WINDOW     set to open no window (tests)
@@ -72,8 +73,14 @@ def settings_from_env() -> CallSettings:
         prism_url=os.environ.get("PRISM_VOICE_PRISM_URL") or PRODUCTION_URL,
         delegation=os.environ.get("PRISM_VOICE_DELEGATION") or "client",
         voice=os.environ.get("PRISM_VOICE_VOICE") or None,
+        progress_line_every_s=(None if progress_lines_off(os.environ)
+                               else CallSettings.progress_line_every_s),
         log_dir=Path(log_dir),
     )
+
+
+def progress_lines_off(environ: Mapping[str, str]) -> bool:
+    return environ.get("PRISM_VOICE_PROGRESS_LINES", "").strip().lower() in ("false", "0", "no")
 
 
 def rime_key_for(settings: CallSettings) -> str | None:

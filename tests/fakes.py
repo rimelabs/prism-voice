@@ -30,6 +30,7 @@ class FakePrism:
         self.settings: dict[str, Any] | None = None
         self.audio_bytes = 0
         self.audio = bytearray()  # The mic audio Prism heard, decoded.
+        self.order: list[str] = []  # Every event type the bridge sent, audio included, in order.
         self.closed = False
         self._ids = itertools.count(1)
         self.delegations: set[str] = set()
@@ -101,6 +102,11 @@ class FakePrism:
         self.timed_out.add(delegation_id)
         self.emit("session.delegation.done", delegation_id=delegation_id, status="failed")
 
+    def idle_close(self, idle_timeout_s: float = 300) -> None:
+        """Prism closes the conversation: nothing but mic audio came for idle_timeout_s."""
+        self.emit("session.idle_timeout", reason="idle_timeout", idle_timeout_s=idle_timeout_s)
+        self.incoming.put_nowait(None)
+
     def end_response(self, response_id: str, status: str = "completed") -> None:
         self.emit(
             "response.done",
@@ -112,6 +118,7 @@ class FakePrism:
     async def send(self, raw: str) -> None:
         event = json.loads(raw)
         kind = event["type"]
+        self.order.append(kind)
         if kind == "input_audio_buffer.append":
             self.audio_bytes += len(event["audio"])
             self.audio.extend(base64.b64decode(event["audio"]))
@@ -241,6 +248,19 @@ def _maybe_json(text: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError:
         return text
+
+
+class FakeClock:
+    """The bridge's clock, moved by the test."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 class FakePage:

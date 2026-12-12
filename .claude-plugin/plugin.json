@@ -31,6 +31,12 @@
       "description": "A Prism voice; empty for Prism's default.",
       "default": ""
     },
+    "progress_lines": {
+      "type": "boolean",
+      "title": "Progress lines",
+      "description": "While a voice request runs for minutes and nobody speaks, Prism says how it is going every 5 minutes.",
+      "default": true
+    },
     "port": {
       "type": "number",
       "title": "Port",

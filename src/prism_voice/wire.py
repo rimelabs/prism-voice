@@ -190,6 +190,7 @@ class Voice(StrEnum):
     CONNECTING = "connecting"  # The page is open; Prism is connecting or reconnecting.
     LISTENING = "listening"
     SPEAKING = "speaking"  # The page is playing Prism's reply.
+    PAUSED = "paused"  # Prism closed the idle call and nothing runs; speech or work resumes it.
     CLOSED = "closed"  # Prism refused or failed, or the bridge can't run; `notice` says why.
 
 

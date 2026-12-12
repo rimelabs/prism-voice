@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from fakes import FakePage, FakePlugin, FakePrism
 from rimelabs_sdk import Rime
@@ -12,10 +13,16 @@ from prism_voice.eventlog import EventLog
 
 @dataclass
 class Call:
-    prism: FakePrism
+    connections: list[FakePrism]  # One per Prism conversation the call opened, oldest first.
     page: FakePage
     plugin: FakePlugin
     desk: Desk
+    log_path: Path
+
+    @property
+    def prism(self) -> FakePrism:
+        """The latest conversation."""
+        return self.connections[-1]
 
 
 def call_settings(tmp_path, **overrides) -> CallSettings:
@@ -26,26 +33,31 @@ def call_settings(tmp_path, **overrides) -> CallSettings:
 
 
 @asynccontextmanager
-async def running_call(monkeypatch, tmp_path, **overrides):
-    """A Desk and one VoiceCall, with Prism, the page and the plugin faked on their wires."""
-    prism = FakePrism()
+async def running_call(monkeypatch, tmp_path, clock=None, **overrides):
+    """A Desk and one VoiceCall, with Prism, the page and the plugin faked on their wires. Each
+    Prism conversation the call opens is a new FakePrism. clock, if given, is the Desk's."""
+    connections: list[FakePrism] = []
+    opened = asyncio.Event()
 
     async def connect(endpoint, **kwargs):
-        return prism
+        connections.append(FakePrism())
+        opened.set()
+        return connections[-1]
 
     monkeypatch.setattr(realtime_client, "connect", connect)
     settings = call_settings(tmp_path, **overrides)
     plugin = FakePlugin()
     page = FakePage()
     log = EventLog(settings.log_dir, "test")
-    desk = Desk(settings, plugin, log)
+    desk = Desk(settings, plugin, log, **({"clock": clock} if clock else {}))
     async with Rime(api_key="local") as rime:
         call = VoiceCall(settings, desk, page, rime, log)
         runner = asyncio.create_task(call.run())
         try:
-            await prism.next_sent("session.update")
+            await opened.wait()
+            await connections[0].next_sent("session.update")
             await page.wait_for(lambda m: m.get("type") == "status" and m.get("state") == "listening")
-            yield Call(prism, page, plugin, desk)
+            yield Call(connections, page, plugin, desk, log.path)
         finally:
             page.close()
             async with asyncio.timeout(5):

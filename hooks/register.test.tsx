@@ -129,6 +129,16 @@ test('/prism starts the bridge with the key in its environment, not its argv', {
   expect(open.env?.PRISM_VOICE_DELEGATION).toBe('tool')
   expect(open.env?.PRISM_VOICE_PORT).toBe('9001')
   expect(open.env?.PRISM_VOICE_DATA_DIR).toBe('/data/prism-voice')
+  expect(open.env?.PRISM_VOICE_PROGRESS_LINES).toBe('true')
+})
+
+test('with progress lines off, the bridge is told so', { options: { progress_lines: false } }, async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  const [open] = bridge.opened as [ChildOpenArgs]
+  expect(open.env?.PRISM_VOICE_PROGRESS_LINES).toBe('false')
 })
 
 test('a submit line becomes the user\'s prompt, and its turn is named for the task', async ($, on) => {
@@ -526,6 +536,27 @@ test('muted, the band says so and its button unmutes', async ($, on) => {
   expect(await ui.find({ type: 'Button', key: 'stop' })).toBeUndefined()
   await ui.press({ key: 'mute' })
   expect(bridge.of('mute')).toEqual([{ type: 'mute', muted: false }])
+  await ui.unmount()
+})
+
+test('paused, the band says how to resume, and Mute stays: the mic is what resumes it', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  bridge.say(view({ voice: 'paused', notice: 'Paused while nothing runs. Speak to resume.' }))
+  await clock.settle()
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect((await ui.find({ type: 'Text', text: /^Prism: / }))?.text).toBe('Prism: paused, speak to resume')
+    expect((await ui.find({ type: 'Button', key: 'mute' }))?.text).toBe('Mute')
+    await ui.unmount()
+  }
+  bridge.say(view({ voice: 'paused', muted: true }))
+  await clock.settle()
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^Prism: / }))?.text).toBe('Prism: paused (mic muted; unmute and speak to resume)')
   await ui.unmount()
 })
 

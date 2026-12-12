@@ -56,6 +56,9 @@ function onStatus(m) {
     over = true;
     setStatus(m.detail);
     callOver();
+  } else if (m.state === "paused") {
+    // The mic keeps sending: the bridge resumes the call when it hears speech.
+    setStatus(m.detail || "Paused. Speak to resume.");
   } else {
     over = true;
     setStatus(m.detail || "A call is already open for this session.", "bad");
