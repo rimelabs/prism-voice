@@ -70,6 +70,10 @@ class CallSettings:
     delegation_timeout_s: float = 300.0  # Prism's maximum for client delegation.
     answer_by_s: float = 270.0  # A Partial answer goes out before Prism gives up.
     transcript_wait_s: float = 3.0
+    # A turn the user starts this soon after a request is taken may be the rest of it. Prism
+    # takes about a second to hand off, so this covers pauses of up to about 2.5 s. Every
+    # delegated request reaches Claude Code this much later.
+    follow_on_s: float = 1.5
     quiet_s: float = 1.0  # How long Prism must be quiet before an announcement.
     log_dir: Path = Path("logs")
 
@@ -244,9 +248,12 @@ class Desk:
 
     # --- Requests in -----------------------------------------------------------------------
     def on_delegation_created(self, delegation_id: str, socket: DelegatingSocket) -> None:
-        self._spawn(self._take_delegation(delegation_id, socket))
+        # Here, not in the task: words said after this event are never an earlier request's.
+        request_number = self.user_lines.cut()
+        self._spawn(self._take_delegation(delegation_id, socket, request_number))
 
-    async def _take_delegation(self, delegation_id: str, socket: DelegatingSocket) -> None:
+    async def _take_delegation(self, delegation_id: str, socket: DelegatingSocket,
+                               request_number: int) -> None:
         text = await self.user_lines.take(self.settings.transcript_wait_s)
         offered, self._offered = self._offered, None
         if offered is not None and text:
@@ -257,11 +264,20 @@ class Desk:
                 "Partial: Nothing went to Claude Code: no request was heard. Ask the user what "
                 "they want done.")}))
             return
-        request = self._submit(text, Delivery.ANSWER)
+        # Queued, not yet sent: a stop meanwhile drops it like any queued request.
+        request = self._queue(text, Delivery.ANSWER)
         request.delegation_id = delegation_id
         request.socket = socket
         request.deadline = asyncio.get_running_loop().call_later(
             self.settings.answer_by_s, self._deadline_passed, request)
+        rest = await self.user_lines.follow_on(request_number, self.settings.follow_on_s,
+                                               self.announcer.is_quiet)
+        if request.task.state is TaskState.DROPPED:
+            return  # Stopped while it waited; the stop settled its delegation.
+        if rest:
+            self.board.add_to_request(request.task, rest)
+            self.log("desk", "follow_on", task=request.task.id, text=rest)
+        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.request))
 
     def on_delegation_done(self, delegation_id: str, status: str) -> None:
         if status != "failed":
@@ -273,11 +289,15 @@ class Desk:
             self._cancel_deadline(request)
             request.delivery = Delivery.ANNOUNCE
 
-    def _submit(self, text: str, delivery: Delivery) -> VoiceRequest:
+    def _queue(self, text: str, delivery: Delivery) -> VoiceRequest:
         task = self.board.add_voice(text)
         request = VoiceRequest(task, delivery)
         self._requests[task.id] = request
-        self.plugin.send(wire.Submit(task=task.id, text=text))
+        return request
+
+    def _submit(self, text: str, delivery: Delivery) -> VoiceRequest:
+        request = self._queue(text, delivery)
+        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.request))
         return request
 
     def _deadline_passed(self, request: VoiceRequest) -> None:
@@ -364,6 +384,7 @@ class Desk:
         """Stop the running turn (voice or typed) and drop the voice requests queued behind it."""
         running = self.board.running()
         dropped = self.board.queued_voice()
+        self.user_lines.cut()  # The stop's words go with the next request, not a dropped one.
         for task in dropped:
             self.board.drop(task.id)
             self._settle_stopped(task, by)

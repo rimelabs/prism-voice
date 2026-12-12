@@ -24,6 +24,9 @@ from rimelabs_sdk.realtime import _client as sdk_client
 ACK_WAIT_S = 10.0
 # A request is cut from at most this many of the user's lines: more before it is small talk.
 REQUEST_LINES = 8
+FOLLOW_ON_POLL_S = 0.05
+# How long a request waits for Prism to settle what the user said after it, at most.
+FOLLOW_ON_CAP_S = 15.0
 
 # Called with the socket that carried the event, which is the one to answer on.
 DelegationListener = Callable[["DelegatingSocket", dict[str, Any]], None]
@@ -145,7 +148,11 @@ class UserLines:
     """What the user said, transcribed, in order. A request takes the lines said since the last
     request; Prism's own lines are left out. A stop's words stay in: Claude Code's abort leaves
     no mark, so "stop, never mind that" in the next request is how it learns the stopped work
-    is not wanted."""
+    is not wanted.
+
+    The newest request owns what the user says next. Prism can hand off the first half of a
+    request the user paused in ("…to the calculator," [1 s] "from Celsius…"), then answer the
+    second half with no new delegation: follow_on gives that half to the request."""
 
     def __init__(self) -> None:
         self._lines: list[str] = []
@@ -153,11 +160,19 @@ class UserLines:
         # User turns that have started but have no transcript yet.
         self._untranscribed: set[str] = set()
         self._changed = asyncio.Event()
+        # The request that owns what the user says next, by number; earlier ones get none of it.
+        self._newest_request = 0
 
     @property
     def heard(self) -> int:
         """How many lines the user has said so far."""
         return len(self._lines)
+
+    def cut(self) -> int:
+        """Prism handed off a request, or stopped one: what the user says from now on is not
+        for any earlier request. Returns the new request's number, for follow_on."""
+        self._newest_request += 1
+        return self._newest_request
 
     def user_started(self, item_id: str) -> None:
         self._untranscribed.add(item_id)
@@ -185,3 +200,28 @@ class UserLines:
         # A turn that never gets a transcript must not hold up every later take.
         self._untranscribed.clear()
         return "\n".join(new[-REQUEST_LINES:])
+
+    async def follow_on(self, request_number: int, window_s: float,
+                        prism_quiet: Callable[[], bool], cap_s: float = FOLLOW_ON_CAP_S) -> str:
+        """What the user goes on to say right after a request was taken, for it to add.
+
+        Nothing, unless the user starts a turn within window_s. Then it waits for Prism to
+        decide what that turn was: a newer request (Prism heard a request of its own) keeps
+        the words for that one; Prism going quiet without one means they belong here."""
+        loop = asyncio.get_running_loop()
+        window_ends = loop.time() + window_s
+        gives_up = loop.time() + cap_s
+        user_went_on = False
+        while loop.time() < gives_up:
+            if self._newest_request != request_number:
+                return ""
+            if not user_went_on:
+                user_went_on = bool(self._untranscribed) or len(self._lines) > self._taken
+                if not user_went_on and loop.time() >= window_ends:
+                    return ""
+            elif not self._untranscribed and prism_quiet():
+                new = self._lines[self._taken:]
+                self._taken = len(self._lines)
+                return "\n".join(new[-REQUEST_LINES:])
+            await asyncio.sleep(FOLLOW_ON_POLL_S)
+        return ""  # Prism never settled: the words wait for the next request, as before.

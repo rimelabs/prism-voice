@@ -33,6 +33,7 @@ class FakePrism:
         self.closed = False
         self._ids = itertools.count(1)
         self.delegations: set[str] = set()
+        self.started_replies: set[str] = set()  # Replies reply_started began.
         self.timed_out: set[str] = set()
         self.voice = "astra"
         self.speed = 1.0
@@ -63,6 +64,11 @@ class FakePrism:
         self.emit("conversation.item.input_audio_transcription.completed", item_id=item_id,
                   content_index=0, transcript=text)
 
+    def reply_started(self, response_id: str) -> None:
+        """A reply begins; delegate tells what it does."""
+        self.started_replies.add(response_id)
+        self.emit("response.created", response={"id": response_id, "metadata": {}})
+
     def agent_said(self, response_id: str, text: str) -> None:
         """A reply that only speaks, then ends."""
         self.emit("response.created", response={"id": response_id, "metadata": {}})
@@ -83,7 +89,8 @@ class FakePrism:
     def delegate(self, response_id: str, delegation_id: str) -> None:
         """A reply that calls call_expert: Prism announces the delegation, then ends the reply."""
         self.delegations.add(delegation_id)
-        self.emit("response.created", response={"id": response_id, "metadata": {}})
+        if response_id not in self.started_replies:
+            self.emit("response.created", response={"id": response_id, "metadata": {}})
         self.emit("session.delegation.created", response_id=response_id, expert="expert-1",
                   delegation={"id": delegation_id, "type": "delegation"})
         self.end_response(response_id)

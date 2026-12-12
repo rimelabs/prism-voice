@@ -20,7 +20,7 @@ class Call:
 
 def call_settings(tmp_path, **overrides) -> CallSettings:
     values = dict(prism_url="ws://localhost/v1/realtime", log_dir=tmp_path / "logs",
-                  answer_by_s=20.0, transcript_wait_s=0.5, quiet_s=0.05)
+                  answer_by_s=20.0, transcript_wait_s=0.5, quiet_s=0.05, follow_on_s=0.2)
     values.update(overrides)
     return CallSettings(**values)
 
