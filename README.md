@@ -40,8 +40,10 @@ Claude Code: working on "add a test for the date parser"
   or two, the rest goes to Claude Code with it.
 - "How's it going?" gets a short progress report.
 - After a result, Prism may offer the next step Claude Code suggests ("Want me to run the
-  tests?"). Say yes and it goes to Claude Code. If your prompt box never shows a grey
-  suggestion, start `claude` with `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=1`.
+  tests?"). Say yes and it goes to Claude Code. If Prism already asked something with the
+  result, such as the result's own "Want me to commit this?", it doesn't offer the suggestion
+  too. If your prompt box never shows a grey suggestion, start `claude` with
+  `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=1`.
 - A permission prompt shows as "waiting for your OK in the terminal". Prism says so; you answer
   it in the terminal.
 - "Use a different voice", "talk a bit faster" or a voice's name changes how Prism sounds.

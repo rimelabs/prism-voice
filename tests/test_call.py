@@ -171,6 +171,7 @@ async def test_after_a_voice_result_prism_offers_claude_codes_suggestion_and_a_y
         monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         await finish_voice_task(call, "add multiply", "call_1", "u1", "Added multiply.")
+        call.prism.agent_said("resp_result", "Multiply is added.")
         call.desk.on_plugin_event(wire.Suggested("run the tests"))
         await call.prism.until(lambda: call.prism.proactive_replies())
         assert call.prism.system_notes()[-1] == (
@@ -184,6 +185,31 @@ async def test_after_a_voice_result_prism_offers_claude_codes_suggestion_and_a_y
         # conversation.
         assert submit["text"] == ('The user was offered your suggested next prompt, "run the '
                                   'tests", and said:\nyes please')
+
+
+@pytest.mark.parametrize(("read_out", "offered"), [
+    ("Multiply is added, and the tests pass.", True),
+    ("Multiply is added, and the tests pass. Want me to commit it?", False),
+])
+async def test_a_suggestion_is_offered_only_if_prism_asked_nothing_with_the_result(
+        monkeypatch, tmp_path, read_out, offered):
+    # Claude Code's reply often ends with an offer ("Want me to commit this?"), and its
+    # suggestion is the same offer ("yes, commit it"). Prism reads the reply's offer out; the
+    # suggestion offered after it asked the same thing twice.
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.prism.agent_said("resp_hello", "Hi! What should Claude Code work on?")  # Earlier.
+        await finish_voice_task(call, "add multiply", "call_1", "u1",
+                                "Added multiply; tests pass. Want me to commit it?")
+        # The suggestion comes before Prism starts reading the result out, while it is quiet.
+        call.desk.on_plugin_event(wire.Suggested("yes, commit it"))
+        await asyncio.sleep(QUIET_S)
+        call.prism.agent_said("resp_tool", "")  # A reply that only called a tool says nothing.
+        await asyncio.sleep(QUIET_S)
+        call.prism.agent_said("resp_result", read_out)
+        await asyncio.sleep(QUIET_S * 3)
+        suggestion = 'Claude Code suggests the user\'s next request could be: "yes, commit it"'
+        assert (suggestion in call.prism.system_notes()) is offered
+        assert len(call.prism.proactive_replies()) == (1 if offered else 0)
 
 
 async def test_a_suggestion_is_not_offered_after_a_typed_request_or_once_the_user_spoke(

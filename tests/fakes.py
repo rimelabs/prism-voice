@@ -71,8 +71,9 @@ class FakePrism:
         self.emit("response.created", response={"id": response_id, "metadata": {}})
 
     def agent_said(self, response_id: str, text: str) -> None:
-        """A reply that only speaks, then ends."""
-        self.emit("response.created", response={"id": response_id, "metadata": {}})
+        """A reply that only speaks, then ends; it may have started already."""
+        if response_id not in self.started_replies:
+            self.emit("response.created", response={"id": response_id, "metadata": {}})
         self.emit("response.text.done", response_id=response_id, item_id=f"item_{response_id}",
                   output_index=0, content_index=0, text=text)
         self.end_response(response_id)

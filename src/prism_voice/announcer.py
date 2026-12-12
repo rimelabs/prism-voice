@@ -45,6 +45,9 @@ class Announcement:
     still_due: Callable[[], bool] = _always
     # Called once the note is in Prism's conversation, just before Prism is asked to say it.
     on_noted: Callable[[], None] = _nothing
+    # Asked once it is still due: whether it may go out yet. Until then it waits, and the
+    # announcements behind it wait too; still_due must turn false in time.
+    ready: Callable[[], bool] = _always
 
 
 class Announcer:
@@ -130,8 +133,9 @@ class Announcer:
 
     def announce(self, note: str, instruction: str,
                  still_due: Callable[[], bool] = _always,
-                 on_noted: Callable[[], None] = _nothing) -> None:
-        self._pending.append(Announcement(note, instruction, still_due, on_noted))
+                 on_noted: Callable[[], None] = _nothing,
+                 ready: Callable[[], bool] = _always) -> None:
+        self._pending.append(Announcement(note, instruction, still_due, on_noted, ready))
         self._log("announcer", "queued", note=note)
         self._on_queued()
 
@@ -153,6 +157,8 @@ class Announcer:
             if not announcement.still_due():
                 self._pending.popleft()
                 self._log("announcer", "dropped", note=announcement.note)
+                continue
+            if not announcement.ready():
                 continue
             self._last_announced = self._last_note = self._clock()
             for attempt in range(1, ATTEMPTS + 1):
