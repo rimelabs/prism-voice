@@ -134,6 +134,15 @@ def test_spoken_cuts_long_answers_at_a_word():
     assert not text[:-1].endswith(" ")
 
 
+def test_a_shell_command_is_named_only_when_it_is_short_and_plain():
+    assert permission_words("Bash", "npm test") == "run npm test"
+    assert permission_words("Bash", "cd /tmp/work && ls -la && git ls-files") == (
+        "run a shell command")
+    assert permission_words("Bash", "cat /etc/hosts") == "run a shell command"
+    assert step_words((wire.ToolUse("Bash", "git add -A && git commit -m 'Add multiply'"),)) == (
+        "ran a shell command")
+
+
 def test_step_and_permission_words():
     assert step_words((wire.ToolUse("Edit", "/repo/src/app.ts"),
                        wire.ToolUse("Grep", "TODO"))) == "edited app.ts, searched for TODO"

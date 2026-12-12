@@ -62,10 +62,17 @@ _ASK_VERBS = {
 }
 
 
+# A command Prism may say as it is: a few plain words, like "npm test". Anything with paths or
+# shell syntax would be read aloud symbol by symbol.
+_PLAIN_COMMAND = re.compile(r"[\w .=@:+-]{1,40}")
+
+
 def _phrase(verbs: dict[str, str], fallback: str, use: ToolUse) -> str:
     verb = verbs.get(use.name)
     if verb is None or not use.target:
         return f"{fallback} {use.name}"
+    if use.name == "Bash" and not _PLAIN_COMMAND.fullmatch(use.target):
+        return f"{verb} a shell command"
     return f"{verb} {_base(use.target) if use.name in _PATH_TOOLS else use.target}"
 
 
