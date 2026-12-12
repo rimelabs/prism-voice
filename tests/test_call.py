@@ -78,6 +78,57 @@ async def test_prisms_own_lines_never_reach_claude_code(monkeypatch, tmp_path):
         assert submit["text"] == "fix it\nyes, that one"
 
 
+async def test_words_said_right_after_the_hand_off_join_the_request(monkeypatch, tmp_path):
+    # Prism hands off the first half of a request the user paused in, then answers the second
+    # half itself ("Got it, Celsius to Fahrenheit") with no new delegation.
+    async with running_call(monkeypatch, tmp_path) as call:
+        say(call.prism, "item_1", "Add a temperature conversion function to the calculator,")
+        call.prism.delegate("resp_1", "call_1")
+        await asyncio.sleep(0.05)  # The request is taken before the user goes on.
+        call.prism.user_started("item_2")
+        call.prism.agent_said("resp_2", "Got it, Celsius to Fahrenheit, with a test.")
+        call.prism.user_said("item_2", "from Celsius to Fahrenheit, and write a test for it.")
+        submit = await call.plugin.next("submit")
+        assert submit["text"] == ("Add a temperature conversion function to the calculator,\n"
+                                  "from Celsius to Fahrenheit, and write a test for it.")
+        await quiet()
+        assert len(call.plugin.of("submit")) == 1
+
+
+async def test_a_request_of_its_own_right_after_a_hand_off_stays_its_own(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        say(call.prism, "item_1", "run the tests")
+        call.prism.delegate("resp_1", "call_1")
+        await asyncio.sleep(0.05)
+        call.prism.user_started("item_2")
+        call.prism.reply_started("resp_2")  # At the end of the turn, before its transcript.
+        call.prism.user_said("item_2", "and also, what's the weather?")
+        await asyncio.sleep(0.1)  # Prism takes a moment to decide it is a request.
+        call.prism.delegate("resp_2", "call_2")
+        await call.plugin.next("submit", 2)
+        assert [submit["text"] for submit in call.plugin.of("submit")] == [
+            "run the tests", "and also, what's the weather?"]
+
+
+async def test_a_stop_while_a_request_waits_for_more_words_drops_it(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        say(call.prism, "item_1", "rewrite the parser")
+        call.prism.delegate("resp_1", "call_1")
+        await asyncio.sleep(0.05)
+        call.prism.user_started("item_2")
+        call.prism.tool_call("resp_2", "tool_2", "stop_claude_code", {})
+        call.prism.user_said("item_2", "stop, never mind that")
+        output = await call.prism.tool_output_for("tool_2")
+        assert "Dropped 1 waiting request" in str(output)
+        call.prism.end_response("resp_2")
+        await quiet()  # Prism goes quiet: the stop's words must not go to the dropped request.
+        say(call.prism, "item_3", "commit the changes")
+        call.prism.delegate("resp_3", "call_3")
+        submit = await call.plugin.next("submit")
+        assert call.plugin.of("submit") == [submit]
+        assert submit["text"] == "stop, never mind that\ncommit the changes"
+
+
 async def test_a_stops_words_open_the_next_request(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         await voice_task(call, "rewrite the parser", "call_1", "u1")

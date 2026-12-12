@@ -36,6 +36,8 @@ Claude Code: working on "add a test for the date parser"
 
 - **Mute / Unmute** turns your mic off and on for Prism.
 - **Stop** stops what Claude Code is doing. Saying "stop" does the same.
+- You can pause mid-request. If Prism hands off the first half and you go on within a second
+  or two, the rest goes to Claude Code with it.
 - "How's it going?" gets a short progress report.
 - After a result, Prism may offer the next step Claude Code suggests ("Want me to run the
   tests?"). Say yes and it goes to Claude Code. If your prompt box never shows a grey

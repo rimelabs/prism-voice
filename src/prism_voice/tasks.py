@@ -98,6 +98,11 @@ class TaskBoard:
     def add_voice(self, request: str) -> Task:
         return self._new(Origin.VOICE, request)
 
+    def add_to_request(self, task: Task, more: str) -> None:
+        """More words for a voice request not yet sent to Claude Code."""
+        if task.state is TaskState.QUEUED:
+            task.request = f"{task.request}\n{more.strip()}"
+
     def typed(self, text: str) -> Task:
         return self._new(Origin.TYPED, text)
 
