@@ -252,9 +252,6 @@ class Desk:
 
     # --- Prism's client tools ----------------------------------------------------------------
     async def on_tool_call(self, name: str, arguments: dict[str, Any]) -> str:
-        if name in ("check_claude_code", "stop_claude_code"):
-            # The words that asked for a check or a stop are no part of the next request.
-            self._spawn(self.user_lines.set_aside(self.settings.transcript_wait_s))
         if name == "check_claude_code":
             return self.board.status_text()
         if name == "stop_claude_code":
