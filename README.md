@@ -1,1 +1,90 @@
 # prism-voice
+
+Talk to the Claude Code session you already have open. Rime's
+[Prism](https://rime.ai) is the voice: it chats with you, asks when a request is unclear, hands
+real work to Claude Code, and tells you in a sentence or two how it went. Claude Code does the
+work in your session, on your account. Typing in the terminal keeps working: it is the same
+session, and Prism knows what you typed.
+
+## Install
+
+```
+/plugin install prism-voice --marketplace rimelabs/prism-voice
+```
+
+You need [uv](https://docs.astral.sh/uv/) on your `PATH` (the first `/prism` installs the
+bridge's Python packages, about 30 seconds), a Rime API key, and Chrome, Edge, Chromium or
+Brave. Set the key with `/config` → prism-voice → Rime API key. Claude Code keeps it in secure
+storage, and the plugin hands it to the bridge in its environment only.
+
+**Until Rime's hosted Prism has client delegation, set Delegation to `tool`** in `/config`.
+The default, `client`, uses Prism's client delegation API, which a Prism built from source has
+today.
+
+## Use
+
+Type `/prism`. A small window opens: that is the mic and the speaker. Say what you want done.
+
+The call's state and its controls are above Claude Code's prompt:
+
+```
+Prism: listening  [Mute] [Stop]
+Claude Code: working on "add a test for the date parser"
+```
+
+- **Mute / Unmute** turns your mic off and on for Prism.
+- **Stop** stops what Claude Code is doing. Saying "stop" does the same.
+- "How's it going?" gets a short progress report.
+- A permission prompt shows as "waiting for your OK in the terminal". Prism says so; you answer
+  it in the terminal.
+- `/prism off` ends voice. `/prism` while it runs opens the window again.
+
+Use headphones: the browser's echo cancellation is all there is.
+
+## Where it runs
+
+The bridge serves the page on `127.0.0.1:8790` (the Port option changes it).
+
+| Where Claude Code runs | What to do |
+|---|---|
+| Your own computer, in a terminal | Nothing: the window opens by itself. |
+| VS Code, local or Remote (SSH, containers) | VS Code forwards the port. Open the link in the band above the prompt. If 8790 is taken on your computer, VS Code picks another port: see its Ports view. |
+| Another machine over plain SSH | Connect with `ssh -L 8790:localhost:8790 <host>`, then open the link from the band on your computer. |
+| Cloud sessions (claude.ai/code) | Not supported yet. |
+
+When Claude Code runs on another machine, no window opens there; the band shows the link
+instead. The page is `http://localhost:8790/<token>/`. Through a forwarded port it is still
+`localhost` to your browser, which lets it use the mic.
+
+## Options
+
+Set them with `/config` → prism-voice.
+
+| Option | Default | |
+|---|---|---|
+| Rime API key | none | Needed for Rime's hosted Prism. |
+| Delegation | `client` | `tool` until the hosted Prism has client delegation. |
+| Prism URL | Rime's hosted Prism | Another Prism, such as one on this machine (no key needed). |
+| Voice | Prism's default | A Prism voice name. |
+| Port | `8790` | The voice page's port. |
+
+## How it works
+
+The plugin runs a small Python bridge as a child of your Claude Code session. The bridge
+serves the voice page and holds the call with Prism. When Prism hands off a task, the bridge
+submits it to your session as your own prompt. The plugin tells the bridge what happens in the
+session: typed prompts, each step, the result, permission prompts. Prism says the result in a
+sentence or two and never reads code aloud. When you type a request yourself, Prism is told the
+result but doesn't say it: you are at the terminal.
+
+The page answers only to `localhost`, `127.0.0.1` or `[::1]` and only from its own origin, under
+a random token; another website can't reach it, even by DNS rebinding.
+
+## Develop
+
+```
+uv sync
+uv run pytest                 # the bridge
+claude plugin test .          # the plugin's hooks and band
+claude --plugin-dir .         # a session with this checkout loaded
+```
