@@ -88,3 +88,7 @@ uv run pytest                 # the bridge
 claude plugin test .          # the plugin's hooks and band
 claude --plugin-dir .         # a session with this checkout loaded
 ```
+
+`scripts/real_run.py` runs the whole path against a real Prism: it installs the plugin into a
+fresh Claude Code config, speaks to the voice page with synthesized speech, and transcribes
+what Prism says back. Its docstring has the command.
