@@ -33,9 +33,10 @@ def call_settings(tmp_path, **overrides) -> CallSettings:
 
 
 @asynccontextmanager
-async def running_call(monkeypatch, tmp_path, clock=None, **overrides):
+async def running_call(monkeypatch, tmp_path, clock=None, before_call=(), **overrides):
     """A Desk and one VoiceCall, with Prism, the page and the plugin faked on their wires. Each
-    Prism conversation the call opens is a new FakePrism. clock, if given, is the Desk's."""
+    Prism conversation the call opens is a new FakePrism. clock, if given, is the Desk's;
+    before_call are plugin events the Desk gets before the page connects."""
     connections: list[FakePrism] = []
     opened = asyncio.Event()
 
@@ -50,6 +51,8 @@ async def running_call(monkeypatch, tmp_path, clock=None, **overrides):
     page = FakePage()
     log = EventLog(settings.log_dir, "test")
     desk = Desk(settings, plugin, log, **({"clock": clock} if clock else {}))
+    for event in before_call:
+        desk.on_plugin_event(event)
     async with Rime(api_key="local") as rime:
         call = VoiceCall(settings, desk, page, rime, log)
         runner = asyncio.create_task(call.run())

@@ -54,8 +54,16 @@ def test_the_bands_buttons():
     assert wire.parse_event('{"type":"stop"}') == wire.Stop()
 
 
+def test_the_sessions_history():
+    line = ('{"type":"history","messages":[{"role":"user","text":"add divide"},'
+            '{"role":"assistant","text":"Added it."}]}')
+    assert wire.parse_event(line) == wire.SessionHistory((
+        wire.PastMessage("user", "add divide"), wire.PastMessage("assistant", "Added it.")))
+
+
 @pytest.mark.parametrize("line", [
     '{"type":"turn.begun","turn":"u1"}',          # an unknown type
+    '{"type":"history","messages":[{"role":"tool","text":"x"}]}',  # an unknown role
     '{"type":"turn.ended","turn":"u1"}',          # a missing field
     '{"type":"turn.ended","turn":"u1","answer":"x","reason":"later"}',  # an unknown reason
     '{"type":"typed","text":5}',                   # a field of the wrong type

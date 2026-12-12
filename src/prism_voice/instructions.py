@@ -167,3 +167,9 @@ def prism_instructions(mode: DelegationMode) -> str:
 
 GREETING_INSTRUCTION = ("Greet the user in one short sentence: say you're listening and can "
                         "pass work to Claude Code in their terminal.")
+# When the session has history: the note before it says what the user was doing.
+GREETING_AFTER_HISTORY_INSTRUCTION = (
+    "Greet the user in one short sentence. The note above says what they were doing with "
+    "Claude Code before this call: name it in a few words and ask if they want to keep going, "
+    "such as: You were adding unit conversions; want to keep going? Don't read code or file "
+    "paths aloud.")

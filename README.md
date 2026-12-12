@@ -47,6 +47,9 @@ Claude Code: working on "add a test for the date parser"
 - "Use a different voice", "talk a bit faster" or a voice's name changes how Prism sounds.
 - "OK, let's stop here" or "bye" ends the call; Claude Code's work goes on. While Claude Code
   works, Prism asks first. `/prism` starts again.
+- `/prism` in a session you've been typing in picks up from there: Prism knows your last
+  prompts and Claude Code's replies, and may open with "You were adding unit conversions; want
+  to keep going?".
 - `/prism off` ends voice. `/prism` while it runs opens the window again.
 - During a long task, Prism says how it's going every 5 minutes if nobody speaks. The
   Progress lines option turns that off.
@@ -97,6 +100,10 @@ runs, the bridge adds a status note every 4 minutes, which keeps the call open. 
 runs, the bridge lets it close and pauses; it opens a new conversation on speech (with the second
 before it, so the first words get through), a typed prompt, or a result to tell. A new
 conversation starts with a note of the last ten lines of the call, so Prism remembers it.
+
+When `/prism` starts, the plugin reads the session's recent messages and passes the prompts and
+replies to the bridge, without tool output, code or Claude Code's own wrappers, capped at about
+1,500 tokens. The first conversation, and each new one after it, opens with them as a note.
 
 ```
 CONNECTING ──connected──► LIVE
