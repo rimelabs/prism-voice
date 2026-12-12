@@ -402,13 +402,16 @@ def session_cost(config: Path) -> float:
     prices = {"sonnet": (3.0, 15.0, 0.30, 3.75), "opus": (15.0, 75.0, 1.50, 18.75),
               "haiku": (1.0, 5.0, 0.10, 1.25)}
     total = 0.0
+    counted: set[str] = set()
     for path in (config / "projects").rglob("*.jsonl"):
         for line in path.read_text().splitlines():
             entry = json.loads(line)
             message = entry.get("message") or {}
             usage = message.get("usage")
-            if entry.get("type") != "assistant" or not usage:
+            # One message is written as a line per content block, each with its usage.
+            if entry.get("type") != "assistant" or not usage or message.get("id") in counted:
                 continue
+            counted.add(message.get("id"))
             model = str(message.get("model", ""))
             fresh, out, cached, written = next(
                 (p for k, p in prices.items() if k in model), prices["opus"])
