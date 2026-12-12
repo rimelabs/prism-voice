@@ -1,0 +1,224 @@
+"""The bridge between Prism and the user's Claude Code session.
+
+Each test drives the fakes on their own wires (Prism's events, the plugin's events) and asserts
+what the other side receives: the commands the plugin reads, the events Prism reads.
+"""
+
+import asyncio
+import json
+
+from conftest import running_call
+
+from prism_voice import wire
+
+QUIET_S = 0.3
+
+
+def say(prism, item: str, text: str) -> None:
+    prism.user_started(item)
+    prism.user_said(item, text)
+
+
+async def voice_task(call, text: str, delegation: str, turn: str) -> dict:
+    """The user says text, Prism delegates, the plugin submits it and Claude Code starts it."""
+    say(call.prism, f"item_{delegation}", text)
+    call.prism.delegate(f"resp_{delegation}", delegation)
+    submits = len(call.plugin.of("submit"))
+    submit = await call.plugin.next("submit", submits + 1)
+    call.desk.on_plugin_event(wire.TurnStarted(turn=turn, task=submit["task"], text=submit["text"]))
+    return submit
+
+
+async def quiet() -> None:
+    await asyncio.sleep(QUIET_S)
+
+
+async def test_first_update_turns_on_client_delegation(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        session = call.prism.settings
+        assert session["delegation"]["type"] == "client"
+        assert session["delegation"]["client"] == {"timeout_ms": 300000}
+        names = {tool["function"]["name"] for tool in session["tools"]}
+        assert names == {"check_claude_code", "stop_claude_code"}
+
+
+async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        say(call.prism, "item_1", "add a test for the parser")
+        call.prism.delegate("resp_1", "call_1")
+        submit = await call.plugin.next("submit")
+        assert submit["text"] == "add a test for the parser"
+
+
+async def test_the_result_answers_the_delegation_once_and_asks_for_no_reply(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "add a test for the parser", "call_1", "u1")
+        call.desk.on_plugin_event(wire.TurnEnded(
+            turn="u1", reason="answer",
+            answer="I added **two tests**:\n\n```python\ndef test_empty(): ...\n```\n"))
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        await quiet()
+        assert call.prism.answers("call_1") == [
+            {"answer": "I added two tests: (code on screen)"}]
+        assert call.prism.proactive_replies() == []
+
+
+async def test_a_failed_turn_answers_status_failed(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "deploy it", "call_1", "u1")
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="error"))
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        assert call.prism.answers("call_1") == [{"status": "failed"}]
+
+
+async def test_a_typed_turn_is_told_to_prism_and_never_spoken(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.desk.on_plugin_event(wire.Typed("rename foo to bar in utils.py"))
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None,
+                                                   text="rename foo to bar in utils.py"))
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", reason="answer",
+                                                 answer="Renamed `foo` to `bar` in 3 places."))
+        await call.prism.until(lambda: len(call.prism.system_notes()) == 2)
+        await quiet()
+        assert call.prism.system_notes() == [
+            'The user typed to Claude Code in the terminal: "rename foo to bar in utils.py"',
+            'Claude Code answered the typed request "rename foo to bar in utils.py": '
+            "Renamed foo to bar in 3 places.",
+        ]
+        assert call.prism.proactive_replies() == []
+
+
+async def test_check_answers_with_the_running_request_and_its_last_step(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "make the tests pass", "call_1", "u1")
+        call.desk.on_plugin_event(wire.TurnStep(turn="u1", text="",
+                                                tools=(wire.ToolUse("Bash", "npm test"),)))
+        call.prism.tool_call("resp_2", "tool_1", "check_claude_code", {})
+        output = (await call.prism.tool_output_for("tool_1"))["item"]["output"]
+        assert '"make the tests pass"' in output and "ran npm test" in output
+
+
+async def test_stop_aborts_the_running_turn_and_answers_its_delegation(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "rewrite the parser", "call_1", "u1")
+        call.prism.tool_call("resp_2", "tool_1", "stop_claude_code", {})
+        assert await call.plugin.next("abort") == {"type": "abort", "turn": "u1"}
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        assert call.prism.answers("call_1") == [
+            {"answer": "Partial: Stopped before it finished, as the user asked."}]
+        # Claude Code then ends the turn as aborted; nothing more goes to Prism for it.
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="aborted"))
+        await quiet()
+        assert len(call.prism.answers("call_1")) == 1 and call.prism.proactive_replies() == []
+
+
+async def test_stop_drops_a_queued_voice_task_and_aborts_it_if_its_turn_starts(
+        monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "rewrite the parser", "call_1", "u1")
+        say(call.prism, "item_2", "then update the docs")
+        call.prism.delegate("resp_2", "call_2")
+        queued = await call.plugin.next("submit", 2)
+        call.prism.tool_call("resp_3", "tool_1", "stop_claude_code", {})
+        await call.plugin.next("abort")
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="aborted"))
+        # Claude Code had already queued the second prompt; it starts, and is aborted at once.
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u2", task=queued["task"],
+                                                   text=queued["text"]))
+        assert await call.plugin.next("abort", 2) == {"type": "abort", "turn": "u2"}
+        await call.prism.until(lambda: call.prism.answers("call_2"))
+        assert call.prism.answers("call_2") == [
+            {"answer": "Partial: Stopped before it finished, as the user asked."}]
+
+
+async def test_a_permission_prompt_answers_the_open_delegation_early(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "clean the build folder", "call_1", "u1")
+        call.desk.on_plugin_event(wire.Permission(tool="Bash", target="rm -rf build"))
+        call.desk.on_plugin_event(wire.SessionState("waiting", "permission prompt"))
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        assert call.prism.answers("call_1") == [{"answer": (
+            "Partial: Claude Code is waiting for your OK in the terminal to run rm -rf build. "
+            "I'll tell you the result when it's done.")}]
+        # Once approved, the turn ends; the result is announced, not sent as a second answer.
+        call.desk.on_plugin_event(wire.SessionState("busy", None))
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Removed build/.",
+                                                 reason="answer"))
+        await call.prism.until(lambda: len(call.prism.proactive_replies()) == 1)
+        assert len(call.prism.answers("call_1")) == 1
+        assert any("Removed build/." in note for note in call.prism.system_notes())
+
+
+async def test_a_permission_prompt_without_a_delegation_is_announced(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.desk.on_plugin_event(wire.Typed("delete the logs"))
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None, text="delete the logs"))
+        call.desk.on_plugin_event(wire.Permission(tool="Bash", target="rm logs/*.log"))
+        call.desk.on_plugin_event(wire.SessionState("waiting", "permission prompt"))
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        request = call.prism.proactive_replies()[0]
+        instruction = request["response"]["prism_instruction"]
+        assert "waiting for their OK in the terminal to run rm logs/*.log" in instruction
+        assert any("waiting for the user's OK in the terminal to run rm logs/*.log" in note
+                   for note in call.prism.system_notes())
+
+
+async def test_past_the_deadline_partial_now_and_the_result_announced_later(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path, answer_by_s=0.3) as call:
+        await voice_task(call, "migrate the database", "call_1", "u1")
+        call.desk.on_plugin_event(wire.TurnStep(turn="u1", text="",
+                                                tools=(wire.ToolUse("Read", "/r/db/schema.sql"),)))
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        [partial] = call.prism.answers("call_1")
+        assert partial["answer"].startswith("Partial: Claude Code is still working on it.")
+        assert "read schema.sql" in partial["answer"]
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Migrated 4 tables.",
+                                                 reason="answer"))
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        assert len(call.prism.answers("call_1")) == 1
+        assert any("Migrated 4 tables." in note for note in call.prism.system_notes())
+
+
+async def test_an_announcement_waits_until_prism_is_quiet(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path, answer_by_s=0.1, quiet_s=0.4) as call:
+        await voice_task(call, "migrate the database", "call_1", "u1")
+        await call.prism.until(lambda: call.prism.answers("call_1"))
+        call.prism.user_started("item_talking")  # The user starts talking and keeps on.
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Migrated.", reason="answer"))
+        await asyncio.sleep(0.8)
+        assert call.prism.proactive_replies() == []
+        call.prism.user_said("item_talking", "never mind")
+        call.prism.agent_said("resp_okay", "Okay.")  # Prism answers, then is ready again.
+        await call.prism.until(lambda: call.prism.proactive_replies(), timeout=3)
+
+
+async def test_a_delegation_prism_gave_up_on_gets_no_late_answer(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "migrate the database", "call_1", "u1")
+        call.prism.delegation_failed("call_1")
+        await asyncio.sleep(0.1)
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Migrated.", reason="answer"))
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        assert call.prism.answers("call_1") == []
+        assert any("Migrated." in note for note in call.prism.system_notes())
+
+
+async def test_tool_mode_offers_call_claude_code_and_announces_the_result(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
+        session = call.prism.settings
+        assert "delegation" not in session
+        assert {tool["function"]["name"] for tool in session["tools"]} == {
+            "call_claude_code", "check_claude_code", "stop_claude_code"}
+        call.prism.tool_call("resp_1", "tool_1", "call_claude_code",
+                             {"request": "add a test for the parser"})
+        submit = await call.plugin.next("submit")
+        assert submit["text"] == "add a test for the parser"
+        output = json.loads((await call.prism.tool_output_for("tool_1"))["item"]["output"])
+        assert output["status"] == "pending"
+        call.prism.end_response("resp_1")  # Prism says the hand-off line and ends the reply.
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=submit["task"],
+                                                   text=submit["text"]))
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Added the test.",
+                                                 reason="answer"))
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        assert any("Added the test." in note for note in call.prism.system_notes())

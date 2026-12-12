@@ -1,0 +1,54 @@
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from fakes import FakePage, FakePlugin, FakePrism
+from rimelabs_sdk import Rime
+from rimelabs_sdk.realtime import _client as realtime_client
+
+from prism_voice.call import CallSettings, Desk, VoiceCall
+from prism_voice.eventlog import EventLog
+
+
+@dataclass
+class Call:
+    prism: FakePrism
+    page: FakePage
+    plugin: FakePlugin
+    desk: Desk
+
+
+def call_settings(tmp_path, **overrides) -> CallSettings:
+    values = dict(prism_url="ws://localhost/v1/realtime", log_dir=tmp_path / "logs",
+                  answer_by_s=20.0, transcript_wait_s=0.5, quiet_s=0.05)
+    values.update(overrides)
+    return CallSettings(**values)
+
+
+@asynccontextmanager
+async def running_call(monkeypatch, tmp_path, **overrides):
+    """A Desk and one VoiceCall, with Prism, the page and the plugin faked on their wires."""
+    prism = FakePrism()
+
+    async def connect(endpoint, **kwargs):
+        return prism
+
+    monkeypatch.setattr(realtime_client, "connect", connect)
+    settings = call_settings(tmp_path, **overrides)
+    plugin = FakePlugin()
+    page = FakePage()
+    log = EventLog(settings.log_dir, "test")
+    desk = Desk(settings, plugin, log)
+    async with Rime(api_key="local") as rime:
+        call = VoiceCall(settings, desk, page, rime, log)
+        runner = asyncio.create_task(call.run())
+        try:
+            await prism.next_sent("session.update")
+            await page.wait_for(lambda m: m.get("type") == "status" and m.get("state") == "ready")
+            yield Call(prism, page, plugin, desk)
+        finally:
+            page.close()
+            async with asyncio.timeout(5):
+                await runner
+            await desk.close()
+            log.close()

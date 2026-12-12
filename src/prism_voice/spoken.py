@@ -41,8 +41,12 @@ def spoken(answer: str, limit: int = ANSWER_LIMIT) -> str:
     return text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
 
 
+# Tools whose target is a file path: a person names the file, not the whole path.
+_PATH_TOOLS = {"Read", "Edit", "MultiEdit", "Write", "NotebookEdit"}
+
+
 def _base(path: str) -> str:
-    return path.rstrip("/").rsplit("/", 1)[-1] if "/" in path and "://" not in path else path
+    return path.rstrip("/").rsplit("/", 1)[-1]
 
 
 _STEP_VERBS = {
@@ -62,7 +66,7 @@ def _phrase(verbs: dict[str, str], fallback: str, use: ToolUse) -> str:
     verb = verbs.get(use.name)
     if verb is None or not use.target:
         return f"{fallback} {use.name}"
-    return f"{verb} {_base(use.target)}"
+    return f"{verb} {_base(use.target) if use.name in _PATH_TOOLS else use.target}"
 
 
 def step_words(tools: Iterable[ToolUse]) -> str:
