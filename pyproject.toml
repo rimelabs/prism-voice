@@ -1,0 +1,31 @@
+[project]
+name = "prism-voice"
+version = "0.1.0"
+description = "Talk to your running Claude Code session through Rime's Prism."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.11",
+    "rimelabs-sdk==0.1.0a33",
+]
+
+[project.scripts]
+prism-voice-bridge = "prism_voice.__main__:main"
+
+[build-system]
+requires = ["uv_build>=0.11.29,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "playwright>=1.66.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["tests"]

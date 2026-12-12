@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+runs/
+logs/
+.claude-plugin/types/
+node_modules/
