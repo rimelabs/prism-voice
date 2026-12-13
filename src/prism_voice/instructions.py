@@ -20,6 +20,10 @@ LATER = "I'll tell you the result when it's done."
 # that can't browse or run anything, so without this it declines "can you search the web…".
 CLAUDE_CODE_CAN = ("read, write and run code, work with files, git and shell commands, search "
                    "the web and read web pages")
+# check_claude_code's answer before anything has run in this call. "It has not run anything
+# yet" read to Prism as "there was no earlier work".
+NOTHING_RUN_YET = ("Claude Code is idle. Nothing has run in this call yet. That says nothing "
+                   "about the project's earlier work: hand questions about that to Claude Code.")
 
 # Prism's voices the set_voice tool offers by name: the featured English Coda voices, and
 # aurora and brando. Any other Coda voice but marielle works too; Prism refuses a name it
@@ -59,9 +63,11 @@ def prism_tools(mode: DelegationMode) -> list[r.ToolDefinition]:
     tools = [
         r.ToolDefinition(
             name="check_claude_code",
-            description="What Claude Code is doing right now: the running request, how long "
-            "it has run, its latest steps, what is queued, and whether it waits for the user's "
-            "OK. Use it whenever the user asks how it's going or whether it's done.",
+            description="What Claude Code is doing right now, in this call: the running "
+            "request, how long it has run, its latest steps, what is queued, and whether it "
+            "waits for the user's OK. Use it whenever the user asks how the work is going or "
+            "whether it's done. It knows nothing of the project's earlier work: hand questions "
+            "about that to Claude Code.",
             parameters=NO_ARGS,
             prism_filler=QUIET,
         ),
@@ -141,11 +147,17 @@ def prism_instructions(mode: DelegationMode) -> str:
         "up what Claude Code found.\n"
         "- \"Can you…?\" about something Claude Code can do is a request: say yes and hand it "
         "over. Never say you can't do something Claude Code can do.\n"
+        # Prism knows only this call: asked "where did we leave off?", it said it had no
+        # record of earlier work.
+        "- You know only what was said in this call. Questions about the project are requests "
+        "too: what was done before, where the work was left, what's left to do, what a file "
+        "does. Hand them to Claude Code, which reads the code and its git history. Never say "
+        "there is no record of earlier work.\n"
         "- If a request is too vague to act on, ask one short question first.\n"
         f"- When you hand a request over, say one short line such as: {HANDOFF_LINE} Never say "
         "it is done or what it found until the result comes back.\n"
-        "- If the user asks how it's going, or whether it's done, call check_claude_code. Don't "
-        "hand that question to Claude Code.\n"
+        "- If the user asks how Claude Code's work is going, or whether it's done, call "
+        "check_claude_code. Don't hand that question to Claude Code.\n"
         "- If the user says stop, cancel or never mind about the work, call stop_claude_code "
         "right away, without saying anything first; then say what it tells you.\n"
         "- If the user wants to end the call, such as \"OK, let's stop here\", \"that's all "
