@@ -13,7 +13,7 @@ Settings come from the environment the plugin sets:
   PRISM_VOICE_DATA_DIR      where logs and the app window's browser profile go
   PRISM_VOICE_LOG_DIR       where the JSONL event log goes, if not under the data folder
   PRISM_VOICE_NO_WINDOW     set to open no window (tests)
-  RIME_API_KEY              the Rime API key; not needed for a Prism on this machine
+  RIME_API_KEY              the Rime API key; needed only for Rime's hosted Prism (*.rime.ai)
 
 The port is fixed by default so it can be forwarded once (ssh -L, VS Code) and the browser
 keeps its mic permission for the page's origin between sessions.
@@ -39,7 +39,7 @@ from .view import Panel
 from .window import open_window
 
 DEFAULT_PORT = 8790
-LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+RIME_DOMAIN = "rime.ai"
 NO_KEY = ("No Rime API key. Set it with /config (prism-voice, Rime API key) or RIME_API_KEY, "
           "then run /prism again.")
 REACH_BY_WINDOW = {"app window": wire.Reach.WINDOW, "browser tab": wire.Reach.WINDOW,
@@ -84,11 +84,15 @@ def progress_lines_off(environ: Mapping[str, str]) -> bool:
 
 
 def rime_key_for(settings: CallSettings) -> str | None:
+    """The key for the SDK, or None when Prism needs one and none is set. Only Rime's hosted
+    Prism needs a key; any other (this machine, a team's Prism on a tailnet) gets a placeholder,
+    since the SDK still wants one."""
     key = os.environ.get("RIME_API_KEY", "").strip()
     if key:
         return key
-    # A Prism on this machine (one built from source) takes no key; the SDK still wants one.
-    return "local" if urlparse(settings.prism_url).hostname in LOCAL_HOSTS else None
+    host = urlparse(settings.prism_url).hostname or ""
+    is_rime_hosted = host == RIME_DOMAIN or host.endswith("." + RIME_DOMAIN)
+    return None if is_rime_hosted else "local"
 
 
 async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> int:

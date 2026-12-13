@@ -14,6 +14,7 @@ from pathlib import Path
 import socket
 
 import aiohttp
+import pytest
 from aiohttp import web
 from fakes import FakePrism
 
@@ -184,13 +185,35 @@ async def run_to_exit(tmp_path, **overrides) -> tuple[int, list[dict]]:
     return child.returncode, [json.loads(line) for line in out.decode().splitlines()]
 
 
-async def test_without_a_key_for_a_remote_prism_it_says_so_and_exits(tmp_path):
-    code, lines = await run_to_exit(tmp_path,
-                                    PRISM_VOICE_PRISM_URL="wss://prism.example/v1/realtime")
+@pytest.mark.parametrize("prism_url", ["", "wss://prism.api.rime.ai/v1/realtime"])
+async def test_without_a_key_for_rimes_hosted_prism_it_says_so_and_exits(tmp_path, prism_url):
+    code, lines = await run_to_exit(tmp_path, PRISM_VOICE_PRISM_URL=prism_url)
     assert code == 2
     [view] = lines
     assert view["type"] == "view" and view["voice"] == "closed"
     assert "Rime API key" in view["notice"]
+
+
+@pytest.mark.parametrize("prism_url", ["wss://prism.example.ts.net:8793/v1/realtime",
+                                       "ws://127.0.0.1:9/v1/realtime"])
+async def test_any_other_prism_needs_no_key(tmp_path, prism_url):
+    env = {**os.environ, "PRISM_VOICE_PRISM_URL": prism_url, "PRISM_VOICE_NO_WINDOW": "1",
+           "PRISM_VOICE_DATA_DIR": str(tmp_path), "PRISM_VOICE_PORT": "0",
+           "PYTHONPATH": str(ROOT / "src")}
+    env.pop("RIME_API_KEY", None)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "prism_voice", env=env, cwd=tmp_path,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+    try:
+        view = await read_command(child.stdout, "view", [])
+        assert view["voice"] == "waiting for page", view["notice"]
+        child.stdin.close()
+        async with asyncio.timeout(5):
+            await child.wait()
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            child.kill()
 
 
 async def test_a_busy_port_is_named_and_the_bridge_exits(tmp_path):
