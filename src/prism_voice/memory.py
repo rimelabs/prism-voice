@@ -25,9 +25,10 @@ import json
 import os
 import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from .conversation import VOICE_HEADER, Conversation
 from .spoken import clipped, prose
@@ -46,8 +47,6 @@ INDEX_BYTES = 25_000  # As much of MEMORY.md as Claude Code itself loads.
 # request records, never a prompt worth keeping, so they are skipped unparsed.
 TAIL_BYTES = 4 << 20
 LONG_LINE = 200_000
-# Of the block's room, each section first gets this share; what one leaves goes to the others.
-SHARES = (0.4, 0.4, 0.2)  # Earlier calls, earlier sessions, Claude Code's memory notes.
 
 HEADER = ("Memory of earlier work in this project, newest first. It is the gist, not the whole "
           "story:")
@@ -107,19 +106,18 @@ class CallRecord:
     @classmethod
     def of_call(cls, started: datetime, ended: datetime, board: TaskBoard,
                 conversation: Conversation, offered: str | None,
-                preference: Preference | None) -> CallRecord | None:
+                chosen: Preference | None) -> CallRecord | None:
         """The call's record, or None if nothing in it is worth remembering."""
         requests = tuple(
             Request(clipped(task.request, REQUEST_CHARS), task.state.value,
                     clipped(conversation.said_after_result(task.id) or "", REPLY_CHARS))
             for task in board.tasks() if task.origin is Origin.VOICE
             and task.state is not TaskState.DROPPED)
-        preference = preference or Preference()
-        if not requests and not offered and preference == Preference():
+        chosen = chosen or Preference()
+        if not requests and not offered and chosen == Preference():
             return None
         return cls(started.isoformat(timespec="seconds"), ended.isoformat(timespec="seconds"),
-                   requests, clipped(offered or "", REQUEST_CHARS), preference.voice,
-                   preference.speed)
+                   requests, clipped(offered or "", REQUEST_CHARS), chosen.voice, chosen.speed)
 
     @classmethod
     def from_json(cls, data: dict) -> CallRecord:
@@ -150,24 +148,39 @@ class Exchange:
     reply: str = ""
 
 
-@dataclass
+class EarlierSession(NamedTuple):
+    last_written: datetime
+    exchanges: list[Exchange]  # Newest first.
+
+
+class Section(NamedTuple):
+    header: str
+    lines: list[str]  # Newest first.
+    share: float  # Of the block's room, what the section gets first.
+
+
+def _local_now() -> datetime:
+    return datetime.now().astimezone()
+
+
 class ProjectMemory:
-    """Read once when the bridge starts; written whenever the call ends."""
+    """Read once when the bridge starts; written whenever the call ends. With places None
+    (memory off), it reads nothing, tells nothing and writes nothing."""
 
-    places: MemoryPlaces | None
-    clock: Callable[[], datetime] = field(default=lambda: datetime.now().astimezone())
-
-    def __post_init__(self) -> None:
-        self.started = self.clock()
+    def __init__(self, places: MemoryPlaces | None,
+                 clock: Callable[[], datetime] = _local_now) -> None:
+        self.places = places
+        self.clock = clock
+        self.started = clock()
         # What was there when the bridge started. This call's own record is written to the file
         # but never told to Prism: the recap already tells a renewed conversation about it.
         self._calls: list[CallRecord] = []
-        self._sessions: list[tuple[datetime, list[Exchange]]] = []
+        self._sessions: list[EarlierSession] = []
         self._notes: list[str] = []
-        if self.places is not None:
-            self._calls = _read_calls(self._path(), self.places.project)
-            self._sessions = _earlier_sessions(self.places.transcript)
-            self._notes = _index_lines(self.places.claude_memory)
+        if places is not None:
+            self._calls = _read_calls(self._path(), places.project)
+            self._sessions = _earlier_sessions(places.transcript)
+            self._notes = _index_lines(places.claude_memory)
 
     @property
     def preference(self) -> Preference | None:
@@ -188,12 +201,13 @@ class ProjectMemory:
             calls.append(_preference_line(self.preference))
         # A voice request is a prompt in its session too: the call's line says it already.
         asked = {_bare(request.asked) for call in self._calls for request in call.requests}
-        sessions = [_exchange_line(exchange, when, now)
-                    for when, exchanges in self._sessions for exchange in exchanges
+        sessions = [_exchange_line(exchange, session.last_written, now)
+                    for session in self._sessions for exchange in session.exchanges
                     if _bare(clipped(exchange.prompt, REQUEST_CHARS)) not in asked]
-        sections = [(CALLS_HEADER, calls), (SESSIONS_HEADER, sessions),
-                    (INDEX_HEADER, self._notes)]
-        return _fit(sections, room)
+        # Calls first: they are short and what was said by voice. Claude Code's notes last: they
+        # are about the project, not about what happened.
+        return _fit([Section(CALLS_HEADER, calls, 0.4), Section(SESSIONS_HEADER, sessions, 0.4),
+                     Section(INDEX_HEADER, self._notes, 0.2)], room)
 
     # --- What the call leaves behind -----------------------------------------------------------
     def remember(self, board: TaskBoard, conversation: Conversation, offered: str | None,
@@ -243,7 +257,7 @@ def _write_private(path: Path, text: str) -> None:
 
 # --- Earlier Claude Code sessions ----------------------------------------------------------------
 
-def _earlier_sessions(transcript: Path | None) -> list[tuple[datetime, list[Exchange]]]:
+def _earlier_sessions(transcript: Path | None) -> list[EarlierSession]:
     """The newest EARLIER_SESSIONS sessions in this session's transcript folder, other than this
     one, that have prose: when each was last written, and its newest exchanges, newest first."""
     if transcript is None:
@@ -256,8 +270,8 @@ def _earlier_sessions(transcript: Path | None) -> list[tuple[datetime, list[Exch
         for path in files[:SESSIONS_LOOKED_AT]:
             exchanges = _exchanges(path)
             if exchanges:
-                when = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
-                sessions.append((when, exchanges[-SESSION_EXCHANGES:][::-1]))
+                written = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+                sessions.append(EarlierSession(written, exchanges[-SESSION_EXCHANGES:][::-1]))
             if len(sessions) == EARLIER_SESSIONS:
                 break
         return sessions
@@ -346,30 +360,29 @@ def _index_lines(path: Path | None) -> list[str]:
 
 # --- The block -----------------------------------------------------------------------------------
 
-def _fit(sections: list[tuple[str, list[str]]], room: int) -> str:
+def _fit(sections: list[Section], room: int) -> str:
     """The sections' lines, each kept whole, within room characters in all. Each section first
     takes up to its share; the room left then goes to the sections in order, a line at a time."""
-    overhead = len(HEADER) + sum(len(header) + 1 for header, lines in sections if lines)
-    lines_room = room - overhead
+    lines_room = room - len(HEADER) - sum(len(s.header) + 1 for s in sections if s.lines)
     kept: list[list[str]] = [[] for _ in sections]
     used = 0
-    for index, (_, lines) in enumerate(sections):
-        share = int(lines_room * SHARES[index])
+    for section, taken in zip(sections, kept):
+        share = int(lines_room * section.share)
         size = 0
-        for line in lines:
+        for line in section.lines:
             if size + len(line) + 3 > share:  # "- " before it, a newline after.
                 break
-            kept[index].append(line)
+            taken.append(line)
             size += len(line) + 3
         used += size
-    for index, (_, lines) in enumerate(sections):
-        for line in lines[len(kept[index]):]:
+    for section, taken in zip(sections, kept):
+        for line in section.lines[len(taken):]:
             if used + len(line) + 3 > lines_room:
                 break
-            kept[index].append(line)
+            taken.append(line)
             used += len(line) + 3
-    parts = [f"{header}\n" + "\n".join(f"- {line}" for line in lines)
-             for (header, _), lines in zip(sections, kept) if lines]
+    parts = [f"{section.header}\n" + "\n".join(f"- {line}" for line in taken)
+             for section, taken in zip(sections, kept) if taken]
     return "\n".join([HEADER, *parts]) if parts else ""
 
 

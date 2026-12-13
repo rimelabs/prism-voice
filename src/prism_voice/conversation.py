@@ -177,11 +177,11 @@ class Conversation:
 
     def said_after_result(self, task_id: str) -> str | None:
         """What Prism said first after this task's result came in: how it told the user."""
-        results = [index for index, line in enumerate(self._lines)
-                   if line.speaker is Speaker.RESULT and line.key == task_id]
-        if not results:
+        result = next((index for index, line in enumerate(self._lines)
+                       if line.speaker is Speaker.RESULT and line.key == task_id), None)
+        if result is None:
             return None
-        return next((line.text for line in self._lines[results[0] + 1:]
+        return next((line.text for line in self._lines[result + 1:]
                      if line.speaker is Speaker.ASSISTANT and line.text), None)
 
     async def take(self, transcript_wait_s: float) -> Said:
