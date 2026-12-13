@@ -60,6 +60,30 @@ async def test_prism_is_told_claude_code_can_search_the_web_and_can_you_is_a_req
                 "it over. Never say you can't do something Claude Code can do.") in instructions
 
 
+@pytest.mark.parametrize("delegation", ["client", "tool"])
+async def test_prism_is_told_questions_about_the_project_go_to_claude_code(
+        monkeypatch, tmp_path, delegation):
+    # Asked "where did we leave off?" in a fresh session, Prism said it had no record of
+    # earlier work; the status tool's "It has not run anything yet" seemed to agree.
+    async with running_call(monkeypatch, tmp_path, delegation=delegation) as call:
+        session = call.prism.settings
+        assert ("- You know only what was said in this call. Questions about the project are "
+                "requests too: what was done before, where the work was left, what's left to "
+                "do, what a file does. Hand them to Claude Code, which reads the code and its "
+                "git history. Never say there is no record of earlier work.\n"
+                ) in session["instructions"]
+        check = next(tool["function"] for tool in session["tools"]
+                     if tool["function"]["name"] == "check_claude_code")
+        assert check["description"].endswith(
+            "It knows nothing of the project's earlier work: hand questions about that to "
+            "Claude Code.")
+        call.prism.tool_call("resp_1", "tool_1", "check_claude_code", {})
+        output = (await call.prism.tool_output_for("tool_1"))["item"]["output"]
+        assert output == ("Claude Code is idle. Nothing has run in this call yet. That says "
+                          "nothing about the project's earlier work: hand questions about that "
+                          "to Claude Code.")
+
+
 async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         say(call.prism, "item_1", "add a test for the parser")

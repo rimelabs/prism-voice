@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import wire
+from .instructions import NOTHING_RUN_YET
 from .spoken import permission_words, spoken, step_words
 
 KEPT_STEPS = 3
@@ -204,7 +205,7 @@ class TaskBoard:
             last = next((task for task in reversed(self._tasks) if task.state.finished
                          and task.state is not TaskState.DROPPED), None)
             if last is None:
-                return "Claude Code is idle. It has not run anything yet." + tail
+                return NOTHING_RUN_YET + tail
             result = spoken(last.answer or "", STATUS_ANSWER_CHARS) or "no answer"
             return (f"Claude Code is idle. Its last task, {last.label()}, ended "
                     f"{last.state.value}: {result}" + tail)
