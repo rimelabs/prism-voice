@@ -541,6 +541,63 @@ async def test_tool_mode_offers_call_claude_code_and_announces_the_result(monkey
         assert any("Added the test." in note for note in call.prism.system_notes())
 
 
+async def test_in_tool_mode_prisms_own_question_goes_with_the_users_answer(monkeypatch, tmp_path):
+    # 12-12: in tool mode Claude Code got only Prism's rewording of the request, so after
+    # "Yes." to Prism's own question it didn't know what the yes was to.
+    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
+        call.prism.agent_said("resp_r", "Multiply is in. Want me to add divide too?")
+        say(call.prism, "item_1", "Yes.")
+        call.prism.tool_call("resp_1", "tool_1", "call_claude_code",
+                             {"request": "Add a divide function too."})
+        submit = await call.plugin.next("submit")
+        assert submit["text"] == (
+            f"{VOICE_HEADER}\n"
+            "Voice assistant: Multiply is in. Want me to add divide too?\n"
+            "User: Yes.\n"
+            'The voice assistant handed this over as: "Add a divide function too."')
+        # Prism's words name the task: "Yes." would tell the band nothing.
+        assert call.desk.board.latest().label() == '"Add a divide function too."'
+
+
+@pytest.mark.parametrize("handed_over, prompt", [
+    ("Add a test for the parser.", "add a test for the parser"),
+    ("Search the web for what's new in Python 3.14.",
+     'add a test for the parser\n'
+     'The voice assistant handed this over as: "Search the web for what\'s new in Python 3.14."'),
+], ids=["same-words", "reworded"])
+async def test_in_tool_mode_the_users_words_go_and_prisms_too_if_they_differ(
+        monkeypatch, tmp_path, handed_over, prompt):
+    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
+        say(call.prism, "item_1", "add a test for the parser")
+        call.prism.tool_call("resp_1", "tool_1", "call_claude_code", {"request": handed_over})
+        submit = await call.plugin.next("submit")
+        assert submit["text"] == prompt
+
+
+async def test_in_tool_mode_prism_says_only_the_hand_off_line(monkeypatch, tmp_path):
+    # Asked to go on after the pending output, Prism added "I'll let you know as soon as I have
+    # the answer." to every hand-off, or guessed how long the work would take.
+    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
+        call.prism.tool_call("resp_1", "tool_1", "call_claude_code", {"request": "run the tests"})
+        await call.prism.tool_output_for("tool_1")
+        call.prism.end_response("resp_1")
+        await quiet()
+        # Any other tool's output is still for Prism to say.
+        call.prism.tool_call("resp_2", "tool_2", "check_claude_code", {})
+        await call.prism.tool_output_for("tool_2")
+        call.prism.end_response("resp_2")
+        await call.prism.until(lambda: continued(call.prism))
+        await quiet()
+        assert continued(call.prism) == ["resp_2"]
+
+
+def continued(prism) -> list[str]:
+    """The replies the bridge asked Prism to go on with after their tool outputs."""
+    return [event["response"]["metadata"]["prism_parent_response_id"]
+            for event in prism.sent_of("response.create")
+            if event["response"]["metadata"].get("prism_cause") == "tool_continuation"]
+
+
 # --- The band's view and buttons ---------------------------------------------------------------
 
 
