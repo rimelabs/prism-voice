@@ -40,6 +40,7 @@ from .instructions import (
     GREETING_AFTER_HISTORY_INSTRUCTION,
     GREETING_INSTRUCTION,
     LATER,
+    RESULT_INSTRUCTION,
     SPEEDS,
     STILL_WORKING,
     WAITING_FOR_OK,
@@ -59,8 +60,6 @@ from .view import Panel
 PRODUCTION_URL = "wss://prism.api.rime.ai/v1/realtime"
 MAX_CONNECT_FAILURES = 5
 STOPPED_ANSWER = "Stopped before it finished, as the user asked."
-RESULT_INSTRUCTION = ("Tell the user in one or two short sentences what Claude Code's result "
-                      "says. Don't read code, file paths or symbols aloud.")
 OFFER_INSTRUCTION = ("Offer it to the user in one short question, such as \"Want me to …?\" "
                      "Hand it to Claude Code only if they say yes.")
 SUGGESTION_FRESH_S = 30.0  # A suggestion this soon after a voice result is about that result.
