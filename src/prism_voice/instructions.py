@@ -20,6 +20,10 @@ LATER = "I'll tell you the result when it's done."
 # that can't browse or run anything, so without this it declines "can you search the web…".
 CLAUDE_CODE_CAN = ("read, write and run code, work with files, git and shell commands, search "
                    "the web and read web pages")
+# How Prism opens a result, in the instructions and in each announced result. Read out bare,
+# a result came in abruptly; a fixed opening line would wear thin, so Prism words it.
+RESULT_LEAD_IN = ("open with a few words of your own that say the result is in and what it's "
+                  "about, worded differently each time, then give its gist")
 # check_claude_code's answer before anything has run in this call. "It has not run anything
 # yet" read to Prism as "there was no earlier work".
 NOTHING_RUN_YET = ("Claude Code is idle. Nothing has run in this call yet. That says nothing "
@@ -155,7 +159,8 @@ def prism_instructions(mode: DelegationMode) -> str:
         "there is no record of earlier work.\n"
         "- If a request is too vague to act on, ask one short question first.\n"
         f"- When you hand a request over, say one short line such as: {HANDOFF_LINE} Never say "
-        "it is done or what it found until the result comes back.\n"
+        "it is done or what it found until the result comes back. When Claude Code's answer "
+        f"comes back, {RESULT_LEAD_IN}.\n"
         "- If the user asks how Claude Code's work is going, or whether it's done, call "
         "check_claude_code. Don't hand that question to Claude Code.\n"
         "- If the user says stop, cancel or never mind about the work, call stop_claude_code "
@@ -178,12 +183,15 @@ def prism_instructions(mode: DelegationMode) -> str:
         "you what they typed and what came back. Don't repeat those results unless asked.\n\n"
         "How to speak:\n"
         "- One or two short sentences, in plain spoken English.\n"
-        "- When a result comes back, give its gist in one or two sentences. Never read code, "
-        "file paths, symbols, URLs or markdown aloud; the details are in the terminal.\n"
+        f"- When a result comes back, {RESULT_LEAD_IN}, in one or two short sentences in all. "
+        "Never read code, file paths, symbols, URLs or markdown aloud; the details are in the "
+        "terminal.\n"
         "- Small talk is fine; keep it brief."
     )
 
 
+RESULT_INSTRUCTION = (f"Tell the user Claude Code's result: {RESULT_LEAD_IN}, in one or two "
+                      "short sentences in all. Don't read code, file paths or symbols aloud.")
 GREETING_INSTRUCTION = ("Greet the user in one short sentence: say you're listening and can "
                         "pass work to Claude Code in their terminal.")
 # When the session has history: the note before it says what the user was doing.

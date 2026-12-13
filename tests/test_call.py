@@ -93,6 +93,20 @@ async def test_prism_offers_its_voice_and_speed_when_asked_what_it_can_do(monkey
                 "slower.\n") in call.prism.settings["instructions"]
 
 
+async def test_prism_opens_a_result_in_words_of_its_own(monkeypatch, tmp_path):
+    # Most results come back as the delegation's answer, read out under the instructions.
+    # Said only under "How to speak", Prism opened 1 of 8 such answers this way; said with the
+    # hand-off too, 10 of 15.
+    async with running_call(monkeypatch, tmp_path) as call:
+        instructions = call.prism.settings["instructions"]
+        lead_in = ("open with a few words of your own that say the result is in and what it's "
+                   "about, worded differently each time, then give its gist")
+        assert ("Never say it is done or what it found until the result comes back. When "
+                f"Claude Code's answer comes back, {lead_in}.\n") in instructions
+        assert (f"- When a result comes back, {lead_in}, in one or two short sentences in "
+                "all.") in instructions
+
+
 async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         say(call.prism, "item_1", "add a test for the parser")
@@ -446,6 +460,12 @@ async def test_past_the_deadline_partial_now_and_the_result_announced_later(monk
         await call.prism.until(lambda: call.prism.proactive_replies())
         assert len(call.prism.answers("call_1")) == 1
         assert any("Migrated 4 tables." in note for note in call.prism.system_notes())
+        # Read out bare, a result came in abruptly: Prism opens it in words of its own.
+        assert call.prism.proactive_replies()[0]["response"]["prism_instruction"] == (
+            "Tell the user Claude Code's result: open with a few words of your own that say "
+            "the result is in and what it's about, worded differently each time, then give its "
+            "gist, in one or two short sentences in all. Don't read code, file paths or symbols "
+            "aloud.")
 
 
 async def test_an_announcement_waits_until_prism_is_quiet(monkeypatch, tmp_path):
