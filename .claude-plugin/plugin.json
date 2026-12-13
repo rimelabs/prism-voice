@@ -37,6 +37,12 @@
       "description": "While a voice request runs for minutes and nobody speaks, Prism says how it is going every 5 minutes.",
       "default": true
     },
+    "memory": {
+      "type": "boolean",
+      "title": "Memory",
+      "description": "Prism remembers the gist of earlier calls and Claude Code sessions in this project.",
+      "default": true
+    },
     "port": {
       "type": "number",
       "title": "Port",

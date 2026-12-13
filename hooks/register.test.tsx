@@ -156,6 +156,46 @@ test('/prism tells the bridge the session so far: prompts and replies, no tool o
   ] }])
 })
 
+test('/prism tells the bridge where this project\'s memory is: its root, transcripts and Claude Code\'s notes', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  const usages: unknown[] = []
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { transcriptPath: '/config/projects/-work/s1.jsonl' } }))
+  on('session.usage', (_, e) => {
+    usages.push(e)
+    return { value: { context: { breakdown: { memoryFiles: [
+      { path: '/work/CLAUDE.md', type: 'Project', tokens: 40 },
+      { path: '/config/projects/-work/memory/MEMORY.md', type: 'AutoMem', tokens: 19 },
+    ] } } } }
+  })
+  await startVoice($, clock)
+
+  const [open] = bridge.opened as [ChildOpenArgs]
+  expect(open.env?.PRISM_VOICE_MEMORY).toBe('true')
+  expect(open.env?.PRISM_VOICE_PROJECT).toBe('/work')
+  expect(open.env?.PRISM_VOICE_TRANSCRIPT).toBe('/config/projects/-work/s1.jsonl')
+  expect(open.env?.PRISM_VOICE_CLAUDE_MEMORY).toBe('/config/projects/-work/memory/MEMORY.md')
+  // The local estimate: it sends nothing to the model.
+  expect(usages).toEqual([{ breakdown: 'summary' }])
+})
+
+test('with memory off, the bridge is told so and where nothing is', { options: { memory: false } }, async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { transcriptPath: '/config/projects/-work/s1.jsonl' } }))
+  await startVoice($, clock)
+
+  const [open] = bridge.opened as [ChildOpenArgs]
+  expect(open.env?.PRISM_VOICE_MEMORY).toBe('false')
+  expect(open.env?.PRISM_VOICE_PROJECT).toBeUndefined()
+  expect(open.env?.PRISM_VOICE_TRANSCRIPT).toBeUndefined()
+  expect(open.env?.PRISM_VOICE_CLAUDE_MEMORY).toBeUndefined()
+})
+
 test('a fresh session sends no history', async ($, on) => {
   engine(on)
   const clock = mock.clock(on)

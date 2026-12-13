@@ -10,7 +10,11 @@ Settings come from the environment the plugin sets:
   PRISM_VOICE_VOICE         a Prism voice; empty for Prism's default
   PRISM_VOICE_PORT          the voice page's port on 127.0.0.1 (default 8790; 0 for any free one)
   PRISM_VOICE_PROGRESS_LINES  false for no spoken progress lines during long tasks
-  PRISM_VOICE_DATA_DIR      where logs and the app window's browser profile go
+  PRISM_VOICE_MEMORY        false for no memory of earlier calls and sessions
+  PRISM_VOICE_PROJECT       the session's project root: whose memory it is (none: no memory)
+  PRISM_VOICE_TRANSCRIPT    the session's transcript; its folder holds the project's sessions
+  PRISM_VOICE_CLAUDE_MEMORY Claude Code's memory index (MEMORY.md) for the project, if any
+  PRISM_VOICE_DATA_DIR      where logs, the call memory and the app window's profile go
   PRISM_VOICE_LOG_DIR       where the JSONL event log goes, if not under the data folder
   PRISM_VOICE_NO_WINDOW     set to open no window (tests)
   RIME_API_KEY              the Rime API key; needed only for Rime's hosted Prism (*.rime.ai)
@@ -34,6 +38,7 @@ from aiohttp import web
 from . import wire
 from .call import PRODUCTION_URL, CallSettings, Desk
 from .eventlog import EventLog
+from .memory import MemoryPlaces
 from .server import Bridge
 from .view import Panel
 from .window import open_window
@@ -76,11 +81,31 @@ def settings_from_env() -> CallSettings:
         progress_line_every_s=(None if progress_lines_off(os.environ)
                                else CallSettings.progress_line_every_s),
         log_dir=Path(log_dir),
+        memory=memory_places(os.environ),
     )
 
 
 def progress_lines_off(environ: Mapping[str, str]) -> bool:
-    return environ.get("PRISM_VOICE_PROGRESS_LINES", "").strip().lower() in ("false", "0", "no")
+    return _is_off(environ, "PRISM_VOICE_PROGRESS_LINES")
+
+
+def memory_places(environ: Mapping[str, str]) -> MemoryPlaces | None:
+    """Where the memory is read and written; None when it is off or no project is named."""
+    project = environ.get("PRISM_VOICE_PROJECT", "").strip()
+    if _is_off(environ, "PRISM_VOICE_MEMORY") or not project:
+        return None
+    return MemoryPlaces(store=data_dir(), project=project,
+                        transcript=_path(environ, "PRISM_VOICE_TRANSCRIPT"),
+                        claude_memory=_path(environ, "PRISM_VOICE_CLAUDE_MEMORY"))
+
+
+def _is_off(environ: Mapping[str, str], name: str) -> bool:
+    return environ.get(name, "").strip().lower() in ("false", "0", "no")
+
+
+def _path(environ: Mapping[str, str], name: str) -> Path | None:
+    value = environ.get(name, "").strip()
+    return Path(value) if value else None
 
 
 def rime_key_for(settings: CallSettings) -> str | None:

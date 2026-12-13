@@ -6,6 +6,7 @@
                         │  VoiceRequests: how each voice request's result reaches the user
                         │  Announcer: notes and announcements into Prism's conversation
                         │  Panel: what Claude Code's band shows, mute included
+                        │  ProjectMemory: earlier calls and sessions; this call, once it ends
                         ▼
     page ◄──mic, speaker──► VoiceCall ◄──► Prism               (one page connection)
 
@@ -49,6 +50,7 @@ from .instructions import (
     prism_instructions,
     prism_tools,
 )
+from .memory import PAST_CHARS, MemoryPlaces, Preference, ProjectMemory
 from .page_audio import BrowserPlayback, MicSource, SpeechGate
 from .prism_socket import DelegatingSocket, connect_with_delegation
 from .progress import ProgressReports
@@ -95,6 +97,7 @@ class CallSettings:
     # announced anyway. Logged gaps were at most 6 ms.
     permission_pair_s: float = 1.0
     log_dir: Path = Path("logs")
+    memory: MemoryPlaces | None = None  # None: Prism remembers nothing between calls.
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "delegation", DelegationMode(self.delegation))
@@ -191,7 +194,10 @@ class Desk:
         # offer of the next step, which Claude Code's suggestion repeats.
         self._prism_spoke_at: float | None = None
         self._prism_asked_at: float | None = None
-        self.speech = Speech(voice=settings.voice)
+        self.memory = ProjectMemory(settings.memory)
+        # A voice and speed the user chose by voice in an earlier call carry over.
+        chosen = self.memory.preference or Preference()
+        self.speech = Speech(voice=chosen.voice or settings.voice, speed=chosen.speed)
         self.ending = Ending.ON
         self._confirm_until = 0.0
         self.ended = asyncio.Event()  # Set with Ending.ENDED: the bridge exits.
@@ -219,7 +225,17 @@ class Desk:
 
     @property
     def instructions(self) -> str:
-        return prism_instructions(self.settings.delegation)
+        return prism_instructions(self.settings.delegation, self.memory_block)
+
+    @property
+    def memory_block(self) -> str:
+        """What Prism remembers of earlier work, in the room the session's history leaves."""
+        return self.memory.block(self.recap.history_chars)
+
+    def recap_note(self) -> str:
+        """The note a new conversation opens with. Its share of the session's history is what
+        the memory block leaves of PAST_CHARS: the two together stay within it."""
+        return self.recap.note(PAST_CHARS - len(self.memory_block))
 
     @property
     def delegation(self) -> dict | None:
@@ -264,7 +280,7 @@ class Desk:
             self.announcer.note(_typed_result(task))
             return
         if task.origin is Origin.VOICE:
-            self.conversation.result(_voice_result(task))
+            self.conversation.result(_voice_result(task), task.id)
         request = self._requests.get(task.id)
         if request is None:
             return
@@ -493,6 +509,16 @@ class Desk:
         self.log("desk", "end_call", working=working and working.id)
         return 'The call ends after this reply. Say a short goodbye, such as "Okay, bye for now."'
 
+    def remember_call(self) -> None:
+        """Writes what this call leaves for the next one: on hang-up, pause, and exit. Only a
+        voice or speed the user chose is kept, not the configured one."""
+        speech = self.speech if self.speech != Speech(voice=self.settings.voice) else None
+        chosen = Preference(speech.voice, speech.speed) if speech is not None else None
+        try:
+            self.memory.remember(self.board, self.conversation, self._offered, chosen)
+        except OSError as error:
+            self.log("desk", "memory.failed", error=repr(error))
+
     def call_ended(self) -> None:
         self.ending = Ending.ENDED
         self.panel.call(wire.Voice.CLOSED, ENDED_NOTICE)
@@ -536,6 +562,7 @@ class Desk:
         task.add_done_callback(self._work.discard)
 
     async def close(self) -> None:
+        self.remember_call()
         for request in self._requests.values():
             self._cancel_deadline(request)
         for task in self._work:
@@ -750,6 +777,7 @@ class VoiceCall:
             if self.desk.ending is Ending.GOODBYE:
                 self.desk.call_ended()
             self.desk.panel.page_left()
+            self.desk.remember_call()
 
     async def _read_page(self) -> None:
         while True:
@@ -812,6 +840,8 @@ class VoiceCall:
                     self._session = session
                     self._rounds = ToolRounds(session, self._answer_tool, self.log)
                     self.log("prism", "connected", session=session.info.session_id)
+                    if memory := self.desk.memory_block:
+                        self.log("prism", "memory.told", chars=len(memory), text=memory)
                     self._enter(Link.LIVE)
                     # The recap goes first: before any announcement, the greeting, or the
                     # words that resumed the call.
@@ -910,6 +940,7 @@ class VoiceCall:
         self._resumed.clear()
         self.log("call", "paused")
         self._enter(Link.PAUSED, PAUSED_NOTICE)
+        self.desk.remember_call()
 
     def _resume(self, reason: str) -> None:
         """PAUSED → CONNECTING. The second of audio before it goes to Prism first, so the words
@@ -934,7 +965,7 @@ class VoiceCall:
         self.desk.panel.call(voice, notice)
 
     async def _replay_recap(self, session: r.RealtimeSession) -> None:
-        note = self.desk.recap.note()
+        note = self.desk.recap_note()
         if not note:
             return
         try:

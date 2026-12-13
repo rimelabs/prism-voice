@@ -137,7 +137,28 @@ def delegation_settings(mode: DelegationMode, timeout_s: float) -> dict | None:
             "filler": {"type": "text", "text": HANDOFF_LINE}}
 
 
-def prism_instructions(mode: DelegationMode) -> str:
+# Prism knows only this call: asked "where did we leave off?", it said it had no record of
+# earlier work.
+ONLY_THIS_CALL = (
+    "- You know only what was said in this call. Questions about the project are requests too: "
+    "what was done before, where the work was left, what's left to do, what a file does. Hand "
+    "them to Claude Code, which reads the code and its git history. Never say there is no "
+    "record of earlier work.\n")
+# With a memory of earlier calls and sessions, Prism gives their gist itself; the rest still
+# goes to Claude Code, and it must not fill gaps with made-up events.
+WITH_MEMORY = (
+    "- Besides this call, you know only the memory at the end of these instructions: a few "
+    "lines about earlier calls and Claude Code sessions in this project. Asked what was done "
+    "before or where the work was left, give the gist from it in a sentence or two, and offer "
+    "to have Claude Code look into the details. For details, or anything the memory doesn't "
+    "cover, such as what's left to do or what a file does, hand the question to Claude Code, "
+    "which reads the code and its git history. Never make up past events, and never say there "
+    "is no record of earlier work.\n")
+
+
+def prism_instructions(mode: DelegationMode, memory: str = "") -> str:
+    """Prism's instructions. `memory`: what it remembers of earlier work in this project, put
+    at the end; "" for none, which leaves the instructions as they were before memory."""
     hand_off = ("call call_expert with expert-1" if mode is DelegationMode.CLIENT
                 else "call call_claude_code with the request in the user's words")
     return (
@@ -151,13 +172,8 @@ def prism_instructions(mode: DelegationMode) -> str:
         "up what Claude Code found.\n"
         "- \"Can you…?\" about something Claude Code can do is a request: say yes and hand it "
         "over. Never say you can't do something Claude Code can do.\n"
-        # Prism knows only this call: asked "where did we leave off?", it said it had no
-        # record of earlier work.
-        "- You know only what was said in this call. Questions about the project are requests "
-        "too: what was done before, where the work was left, what's left to do, what a file "
-        "does. Hand them to Claude Code, which reads the code and its git history. Never say "
-        "there is no record of earlier work.\n"
-        "- If a request is too vague to act on, ask one short question first.\n"
+        + (WITH_MEMORY if memory else ONLY_THIS_CALL)
+        + "- If a request is too vague to act on, ask one short question first.\n"
         f"- When you hand a request over, say one short line such as: {HANDOFF_LINE} Never say "
         "it is done or what it found until the result comes back. When Claude Code's answer "
         f"comes back, {RESULT_LEAD_IN}.\n"
@@ -187,6 +203,7 @@ def prism_instructions(mode: DelegationMode) -> str:
         "Never read code, file paths, symbols, URLs or markdown aloud; the details are in the "
         "terminal.\n"
         "- Small talk is fine; keep it brief."
+        + (f"\n\n{memory}" if memory else "")
     )
 
 

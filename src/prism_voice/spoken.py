@@ -21,6 +21,8 @@ _HEADING = re.compile(r"^\s{0,3}#{1,6}\s*(.*?)\s*#*\s*$", re.MULTILINE)
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+", re.MULTILINE)
 _EMPHASIS = re.compile(r"(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1")
 _LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+# Claude Code's own wrappers in a transcript: slash commands, their output, reminders.
+_TAGGED = re.compile(r"<([a-z][a-z-]*)>.*?</\1>", re.DOTALL)
 
 
 def spoken(answer: str, limit: int = ANSWER_LIMIT) -> str:
@@ -41,6 +43,17 @@ def spoken(answer: str, limit: int = ANSWER_LIMIT) -> str:
     if len(text) <= limit:
         return text
     return text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+
+
+def prose(text: str, limit: int) -> str:
+    """A message's prose: no code blocks, no Claude Code wrappers, no markdown."""
+    return spoken(_FENCE.sub(" ", _TAGGED.sub(" ", text)), limit)
+
+
+def clipped(text: str, limit: int) -> str:
+    """The text on one line, cut to `limit` characters with an ellipsis."""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 # Tools whose target is a file path: a person names the file, not the whole path.

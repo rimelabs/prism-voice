@@ -18,21 +18,16 @@ replayed line for something it has just said.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable
 
 from .conversation import Conversation, Line, Speaker
-from .spoken import spoken
+from .spoken import clipped, prose
 from .wire import PastMessage
 
 RECAP_ENTRIES = 10
 ENTRY_CHARS = 300
 HISTORY_CHARS = 6000  # About 1.5k tokens.
 HISTORY_ENTRY_CHARS = 600
-
-# Claude Code's own wrappers in a transcript: slash commands, their output, reminders.
-_TAGGED = re.compile(r"<([a-z][a-z-]*)>.*?</\1>", re.DOTALL)
-_CODE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
 
 
 class Recap:
@@ -46,29 +41,29 @@ class Recap:
         HISTORY_CHARS, each cut to HISTORY_ENTRY_CHARS, with code and wrappers taken out."""
         lines = []
         for message in messages:
-            text = _prose(message.text)
+            text = prose(message.text, HISTORY_ENTRY_CHARS * 2)
             if text:
                 who = "The user typed" if message.role == "user" else "Claude Code answered"
-                lines.append(f'{who}: "{_short(text, HISTORY_ENTRY_CHARS)}"')
-        kept: list[str] = []
-        size = 0
-        for line in reversed(lines):
-            if size + len(line) > HISTORY_CHARS:
-                break
-            kept.insert(0, line)
-            size += len(line)
-        self._before_call = kept
+                lines.append(f'{who}: "{clipped(text, HISTORY_ENTRY_CHARS)}"')
+        self._before_call = _newest_within(lines, HISTORY_CHARS)
 
     @property
     def has_history(self) -> bool:
         return bool(self._before_call)
 
-    def note(self) -> str:
-        """The system note that opens a new conversation; "" when there is nothing to recall."""
+    @property
+    def history_chars(self) -> int:
+        """How much of the budget the session's history would take, all of it kept."""
+        return sum(len(line) for line in self._before_call)
+
+    def note(self, history_room: int = HISTORY_CHARS) -> str:
+        """The system note that opens a new conversation; "" when there is nothing to recall.
+        Of the session's history, the newest lines that fit in history_room go."""
         parts = []
-        if self._before_call:
+        before_call = _newest_within(self._before_call, history_room)
+        if before_call:
             parts.append("Before this call, the user worked with Claude Code in the terminal. "
-                         "The latest of it, oldest first:\n" + _bullets(self._before_call))
+                         "The latest of it, oldest first:\n" + _bullets(before_call))
         call = [_entry(line) for line in self._conversation.recent(RECAP_ENTRIES)]
         if call:
             parts.append("The connection was renewed. Earlier in this call, oldest first:\n"
@@ -79,9 +74,20 @@ class Recap:
         return "\n".join(parts)
 
 
+def _newest_within(lines: list[str], room: int) -> list[str]:
+    """The newest lines, oldest first, whose characters add up to no more than room."""
+    kept: list[str] = []
+    size = 0
+    for line in reversed(lines):
+        if size + len(line) > room:
+            break
+        kept.insert(0, line)
+        size += len(line)
+    return kept
+
 
 def _entry(line: Line) -> str:
-    text = _short(line.text or "")
+    text = clipped(line.text or "", ENTRY_CHARS)
     if line.speaker is Speaker.USER:
         return f'The user said: "{text}"'
     if line.speaker is Speaker.ASSISTANT:
@@ -94,13 +100,3 @@ def _entry(line: Line) -> str:
 def _bullets(lines: Iterable[str]) -> str:
     return "\n".join(f"- {line}" for line in lines)
 
-
-def _prose(text: str) -> str:
-    """A message's prose: no code blocks, no Claude Code wrappers, no markdown."""
-    text = _CODE.sub(" ", _TAGGED.sub(" ", text))
-    return spoken(text, HISTORY_ENTRY_CHARS * 2)
-
-
-def _short(text: str, limit: int = ENTRY_CHARS) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"

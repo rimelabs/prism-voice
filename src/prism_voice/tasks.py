@@ -189,6 +189,10 @@ class TaskBoard:
             task.state = TaskState.DROPPED
         return task
 
+    def tasks(self) -> list[Task]:
+        """Every task, oldest first."""
+        return list(self._tasks)
+
     def latest(self) -> Task | None:
         """The task added last, in any state."""
         return self._tasks[-1] if self._tasks else None

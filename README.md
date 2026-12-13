@@ -69,6 +69,8 @@ Claude Code: working on "add a test for the date parser"
 - `/prism` in a session you've been typing in picks up from there: Prism knows your last
   prompts and Claude Code's replies, and may open with "You were adding unit conversions; want
   to keep going?".
+- In a new session, "What did we do last time?" or "Where were we?" gets a short answer from
+  Prism's [memory](#memory) of the project. For details, it asks Claude Code.
 - `/prism off` ends voice. `/prism` while it runs opens the window again.
 - During a long task, Prism says how it's going every 5 minutes if nobody speaks. The
   Progress lines option turns that off.
@@ -76,6 +78,27 @@ Claude Code: working on "add a test for the date parser"
   Speak, or type a prompt, and it picks up where it left off.
 
 Use headphones: the browser's echo cancellation is all there is.
+
+## Memory
+
+When `/prism` starts, Prism is told a few lines about earlier work in the project:
+
+- **Earlier calls.** When a call ends (you hang up, it pauses, or the session ends), the plugin
+  writes down what you asked Claude Code by voice, what Prism told you about each result, what
+  was left unfinished, and the voice and speed you chose. That voice and speed carry over to the
+  next call. The last 5 calls are kept.
+- **Earlier sessions.** Your prompts and Claude Code's final replies from the last 3 sessions
+  in the project, read from Claude Code's transcripts. No tool output, no code.
+- **Claude Code's own notes** on the project (its auto memory index, `MEMORY.md`), if any.
+
+With the session's own history, all of it is capped at about 1,500 tokens, newest first. Prism
+uses it for the gist only, and hands anything else to Claude Code.
+
+The calls are kept in one file per project, readable only by you, in the plugin's data folder:
+`~/.claude/plugins/data/prism-voice-prism-voice/memory/<project path, / as ->.json`. Delete
+the file to forget the calls. To turn memory off, set Memory to off in `/plugin configure
+prism-voice@prism-voice`: nothing is read or written, and Prism knows only the call and the
+session, as before.
 
 ## Where it runs
 
@@ -108,6 +131,7 @@ Set them with `/plugin configure prism-voice@prism-voice`. `/config` lists all b
 | Voice | Prism's default | A Prism voice name. |
 | Port | `8790` | The voice page's port. |
 | Progress lines | on | A short spoken update every 5 minutes of silence during a long voice request. |
+| Memory | on | Prism remembers the gist of earlier calls and sessions in the project. See [Memory](#memory). |
 
 ## How it works
 

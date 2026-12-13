@@ -62,7 +62,7 @@ class Speaker(Enum):
 class Line:
     speaker: Speaker
     text: str | None  # None until transcribed, or until Prism's text is done.
-    key: str | None = None  # The user's item id, or Prism's response id.
+    key: str | None = None  # The user's item id, Prism's response id, or a result's task id.
     item_id: str | None = None  # Prism's output item, which a playback cut names.
 
 
@@ -167,13 +167,22 @@ class Conversation:
     def typed(self, text: str) -> None:
         self._lines.append(Line(Speaker.TYPED, text.strip()))
 
-    def result(self, text: str) -> None:
-        self._lines.append(Line(Speaker.RESULT, text.strip()))
+    def result(self, text: str, task_id: str | None = None) -> None:
+        self._lines.append(Line(Speaker.RESULT, text.strip(), task_id))
 
     # --- What comes out ----------------------------------------------------------------------
     def recent(self, count: int) -> list[Line]:
         """The last `count` lines with words, of every kind, oldest first."""
         return [line for line in self._lines if line.text][-count:]
+
+    def said_after_result(self, task_id: str) -> str | None:
+        """What Prism said first after this task's result came in: how it told the user."""
+        results = [index for index, line in enumerate(self._lines)
+                   if line.speaker is Speaker.RESULT and line.key == task_id]
+        if not results:
+            return None
+        return next((line.text for line in self._lines[results[0] + 1:]
+                     if line.speaker is Speaker.ASSISTANT and line.text), None)
 
     async def take(self, transcript_wait_s: float) -> Said:
         """What was said since the last take, for a request.

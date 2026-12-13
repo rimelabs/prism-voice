@@ -229,7 +229,9 @@ async function startBridge($: Engine, options: PluginOptions): Promise<void> {
     PRISM_VOICE_VOICE: String(options.voice ?? ''),
     PRISM_VOICE_PORT: String(options.port ?? DEFAULT_PORT),
     PRISM_VOICE_PROGRESS_LINES: String(options.progress_lines ?? true),
+    PRISM_VOICE_MEMORY: String(options.memory ?? true),
   }
+  if (options.memory !== false) Object.assign(env, await memoryPlaces($))
   // The key travels in the environment only: argv is visible to every user of the machine.
   const key = String(options.rime_api_key ?? '').trim()
   if (key !== '') env.RIME_API_KEY = key
@@ -245,6 +247,29 @@ async function startBridge($: Engine, options: PluginOptions): Promise<void> {
   bridge = started
   void relay($, started)
   await sendHistory($)
+}
+
+/**
+ * Where the bridge finds what Prism remembers of this project: the project's root (whose memory
+ * it is), this session's transcript (its folder holds the project's other sessions), and Claude
+ * Code's memory index, as the context breakdown lists it. What can't be read is left out.
+ */
+async function memoryPlaces($: Engine): Promise<Record<string, string>> {
+  const unread = (error: unknown) => {
+    $.ui.log(`prism-voice: could not read where memory is: ${error}`, { to: 'debug' })
+    return undefined
+  }
+  const env: Record<string, string> = {}
+  const root = await $.session.root().catch(unread)
+  if (root) env.PRISM_VOICE_PROJECT = root
+  const info = await $.session.info().catch(unread)
+  if (info?.transcriptPath) env.PRISM_VOICE_TRANSCRIPT = info.transcriptPath
+  const usage = await $.session.usage({ breakdown: 'summary' }).catch(unread)
+  const index = usage?.context.breakdown?.memoryFiles.find(
+    file => file.type === 'AutoMem' && file.path.endsWith('MEMORY.md'),
+  )
+  if (index) env.PRISM_VOICE_CLAUDE_MEMORY = index.path
+  return env
 }
 
 /** How many of the session's newest messages the bridge gets when voice starts. */
