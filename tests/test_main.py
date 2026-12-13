@@ -191,7 +191,9 @@ async def test_without_a_key_for_rimes_hosted_prism_it_says_so_and_exits(tmp_pat
     assert code == 2
     [view] = lines
     assert view["type"] == "view" and view["voice"] == "closed"
-    assert "Rime API key" in view["notice"]
+    # /config doesn't list a sensitive option such as the key; /plugin configure does.
+    assert "No Rime API key" in view["notice"]
+    assert "/plugin configure prism-voice@prism-voice" in view["notice"]
 
 
 @pytest.mark.parametrize("prism_url", ["wss://prsm-demo.tailfa881b.ts.net:8793/v1/realtime",

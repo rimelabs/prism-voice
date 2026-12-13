@@ -461,15 +461,15 @@ test('a bridge that exits on its own says why, in the band and the transcript, a
   const bridge = fakeBridge(on)
   await startVoice($, clock)
 
-  bridge.say(view({ voice: 'closed', page: '', notice: 'No Rime API key. Set it with /config.' }))
+  bridge.say(view({ voice: 'closed', page: '', notice: 'No Rime API key. Set it with /plugin configure.' }))
   bridge.exit(2)
   await clock.settle()
 
-  expect(shown.transcript).toContain('prism-voice: No Rime API key. Set it with /config.')
+  expect(shown.transcript).toContain('prism-voice: No Rime API key. Set it with /plugin configure.')
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ ...BAND, surface })
     const line = await ui.find({ type: 'Text', text: /stopped/ })
-    expect(line?.text).toBe('Prism voice stopped: No Rime API key. Set it with /config. /prism to start it again.')
+    expect(line?.text).toBe('Prism voice stopped: No Rime API key. Set it with /plugin configure. /prism to start it again.')
     await ui.unmount()
   }
   await prism($)
