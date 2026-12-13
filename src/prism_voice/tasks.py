@@ -90,15 +90,36 @@ class PermissionAnswered:
 PermissionChange = PermissionWaiting | PermissionAnswered
 
 
+@dataclass(frozen=True, eq=False)
+class ToolNamed:
+    """A prompt's PermissionRequest came, naming the tool; the session doesn't wait yet."""
+
+    words: str
+
+
+@dataclass(frozen=True, eq=False)
+class SessionWaiting:
+    """The session waits on a prompt whose PermissionRequest hasn't come yet."""
+
+
+PromptPending = ToolNamed | SessionWaiting
+
+
 class TaskBoard:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._tasks: list[Task] = []
         self._ids = itertools.count(1)
         self._by_turn: dict[str, Task] = {}
-        # The last undecided permission request's words, until the session waits on it.
-        self._asked: str | None = None
-        self.permission: PermissionWaiting | None = None
+        # The permission prompt, from its first signal until it is answered. Its two signals,
+        # the PermissionRequest (which names the tool) and the session's waiting state, come in
+        # either order a few ms apart; the prompt is announced once both are in.
+        #   None ──request──► ToolNamed ──waiting──► PermissionWaiting
+        #   None ──waiting──► SessionWaiting ──request──► PermissionWaiting
+        #   SessionWaiting ──timed out──► PermissionWaiting ("use a tool")
+        #   ToolNamed ──timed out──► None
+        #   PermissionWaiting ──session not waiting──► None (PermissionAnswered)
+        self._prompt: PromptPending | PermissionWaiting | None = None
 
     def _new(self, origin: Origin, request: str) -> Task:
         task = Task(id=f"t{next(self._ids)}", origin=origin, request=request.strip())
@@ -154,7 +175,7 @@ class TaskBoard:
         task.answer = event.answer
         task.ended_at = self._clock()
         if self.permission is not None and self.permission.task is task:
-            self.permission = None
+            self._prompt = None
         return task
 
     def drop(self, task_id: str) -> Task | None:
@@ -174,23 +195,53 @@ class TaskBoard:
         return [task for task in self._tasks
                 if task.origin is Origin.VOICE and task.state is TaskState.QUEUED]
 
-    def permission_asked(self, event: wire.Permission) -> None:
-        self._asked = permission_words(event.tool, event.target)
+    @property
+    def permission(self) -> PermissionWaiting | None:
+        """The prompt waiting on the person, once announced."""
+        return self._prompt if isinstance(self._prompt, PermissionWaiting) else None
+
+    @property
+    def prompt_pending(self) -> PromptPending | None:
+        """A prompt with one of its two signals in, waiting for the other."""
+        return self._prompt if isinstance(self._prompt, ToolNamed | SessionWaiting) else None
+
+    def permission_asked(self, event: wire.Permission) -> PermissionWaiting | None:
+        words = permission_words(event.tool, event.target)
+        if isinstance(self._prompt, SessionWaiting):
+            return self._announce(words)
+        if isinstance(self._prompt, PermissionWaiting):
+            return None  # Late, after its wait ran out: this prompt's, never the next one's.
+        self._prompt = ToolNamed(words)
+        return None
 
     def session_state(self, event: wire.SessionState) -> PermissionChange | None:
-        """Turns a session waiting on a permission prompt into PermissionWaiting, once, and
-        its end into PermissionAnswered."""
+        """A session waiting on a permission prompt is one of its two signals; the session
+        going on ends the prompt."""
         if event.status == "waiting" and event.waiting_for == "permission prompt":
-            if self.permission is not None:
-                return None
-            self.permission = PermissionWaiting(self.running(), self._asked or "use a tool")
-            self._asked = None
-            return self.permission
-        if self.permission is not None and event.status != "waiting":
-            answered = PermissionAnswered(self.permission.task)
-            self.permission = None
-            return answered
+            if isinstance(self._prompt, ToolNamed):
+                return self._announce(self._prompt.words)
+            if self._prompt is None:
+                self._prompt = SessionWaiting()
+            return None
+        if event.status != "waiting" and isinstance(self._prompt,
+                                                    PermissionWaiting | SessionWaiting):
+            ended, self._prompt = self._prompt, None
+            return PermissionAnswered(ended.task) if isinstance(ended, PermissionWaiting) else None
         return None
+
+    def prompt_timed_out(self, pending: PromptPending | None) -> PermissionWaiting | None:
+        """The other signal didn't come in time: a waiting session is announced without its
+        tool, and a request the session never waited on is dropped."""
+        if pending is None or self._prompt is not pending:
+            return None
+        if isinstance(pending, SessionWaiting):
+            return self._announce("use a tool")
+        self._prompt = None
+        return None
+
+    def _announce(self, words: str) -> PermissionWaiting:
+        self._prompt = PermissionWaiting(self.running(), words)
+        return self._prompt
 
     def status_text(self) -> str:
         """What check_claude_code answers."""

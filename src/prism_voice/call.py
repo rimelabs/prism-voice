@@ -54,7 +54,8 @@ from .prism_socket import DelegatingSocket, connect_with_delegation
 from .progress import ProgressReports
 from .recap import Recap
 from .spoken import spoken
-from .tasks import Origin, PermissionWaiting, Task, TaskBoard, TaskState
+from .tasks import (Origin, PermissionChange, PermissionWaiting, PromptPending, Task, TaskBoard,
+                    TaskState)
 from .view import Panel, Tip
 
 PRODUCTION_URL = "wss://prism.api.rime.ai/v1/realtime"
@@ -90,6 +91,9 @@ class CallSettings:
     # past its Partial answer. None: no progress lines.
     progress_line_every_s: float | None = 300.0
     progress_check_s: float = 1.0  # How often a keepalive note or a progress line is checked.
+    # How long a permission prompt's first signal waits for its second before the prompt is
+    # announced anyway. Logged gaps were at most 6 ms.
+    permission_pair_s: float = 1.0
     log_dir: Path = Path("logs")
 
     def __post_init__(self) -> None:
@@ -245,11 +249,9 @@ class Desk:
         elif isinstance(event, wire.SessionHistory):
             self.recap.seed(event.messages)
         elif isinstance(event, wire.Permission):
-            self.board.permission_asked(event)
+            self._prompt_changed(self.board.permission_asked(event))
         elif isinstance(event, wire.SessionState):
-            change = self.board.session_state(event)
-            if isinstance(change, PermissionWaiting):
-                self._permission_waiting(change)
+            self._prompt_changed(self.board.session_state(event))
         elif isinstance(event, wire.Mute):
             self.panel.mute(event.muted)
         elif isinstance(event, wire.Stop):
@@ -321,6 +323,25 @@ class Desk:
 
     def _prism_asked_since(self, moment: float) -> bool:
         return self._prism_asked_at is not None and self._prism_asked_at >= moment
+
+    def _prompt_changed(self, change: PermissionChange | None) -> None:
+        """Announces a permission prompt once the board has both its signals, and caps the
+        wait for the second one."""
+        if isinstance(change, PermissionWaiting):
+            self._permission_waiting(change)
+        pending = self.board.prompt_pending
+        if pending is not None:
+            asyncio.get_running_loop().call_later(
+                self.settings.permission_pair_s, self._prompt_timed_out, pending)
+
+    def _prompt_timed_out(self, pending: PromptPending) -> None:
+        if self.board.prompt_pending is not pending:
+            return  # Paired, or ended, in time.
+        self.log("bridge", "permission.unpaired", first=type(pending).__name__)
+        change = self.board.prompt_timed_out(pending)
+        if change is not None:
+            self._permission_waiting(change)
+            self.panel.work_from(self.board)
 
     def _permission_waiting(self, change: PermissionWaiting) -> None:
         request = self._requests.get(change.task.id) if change.task else None

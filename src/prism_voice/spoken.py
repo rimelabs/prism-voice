@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import NamedTuple
+from urllib.parse import urlparse
 
 from .wire import ToolUse
 
@@ -49,16 +51,30 @@ def _base(path: str) -> str:
     return path.rstrip("/").rsplit("/", 1)[-1]
 
 
-_STEP_VERBS = {
-    "Bash": "ran", "Read": "read", "Edit": "edited", "MultiEdit": "edited", "Write": "wrote",
-    "NotebookEdit": "edited", "Grep": "searched for", "Glob": "looked for files matching",
-    "WebFetch": "fetched", "WebSearch": "searched the web for", "Task": "started a helper for",
-    "Agent": "started a helper for",
-}
+class _ToolWords(NamedTuple):
+    ask: str  # Followed by the target: "run" npm test.
+    did: str  # "ran" npm test.
+    ask_alone: str  # When there's no target that can be said.
+    did_alone: str
 
-_ASK_VERBS = {
-    "Bash": "run", "Read": "read", "Edit": "edit", "MultiEdit": "edit", "Write": "write",
-    "NotebookEdit": "edit", "WebFetch": "fetch", "WebSearch": "search the web for",
+
+_TOOL_WORDS = {
+    "Bash": _ToolWords("run", "ran", "run a shell command", "ran a shell command"),
+    "Read": _ToolWords("read", "read", "read a file", "read a file"),
+    "Edit": _ToolWords("edit", "edited", "edit a file", "edited a file"),
+    "MultiEdit": _ToolWords("edit", "edited", "edit a file", "edited a file"),
+    "Write": _ToolWords("write", "wrote", "write a file", "wrote a file"),
+    "NotebookEdit": _ToolWords("edit", "edited", "edit a notebook", "edited a notebook"),
+    "Grep": _ToolWords("search for", "searched for", "search the files", "searched the files"),
+    "Glob": _ToolWords("look for files matching", "looked for files matching",
+                       "look for files", "looked for files"),
+    "WebFetch": _ToolWords("fetch", "fetched", "fetch a web page", "fetched a web page"),
+    "WebSearch": _ToolWords("search the web for", "searched the web for", "search the web",
+                            "searched the web"),
+    "Task": _ToolWords("start a helper for", "started a helper for", "start a helper",
+                       "started a helper"),
+    "Agent": _ToolWords("start a helper for", "started a helper for", "start a helper",
+                        "started a helper"),
 }
 
 
@@ -67,20 +83,35 @@ _ASK_VERBS = {
 _PLAIN_COMMAND = re.compile(r"[\w .=@:+-]{1,40}")
 
 
-def _phrase(verbs: dict[str, str], fallback: str, use: ToolUse) -> str:
-    verb = verbs.get(use.name)
-    if verb is None or not use.target:
-        return f"{fallback} {use.name}"
-    if use.name == "Bash" and not _PLAIN_COMMAND.fullmatch(use.target):
-        return f"{verb} a shell command"
-    return f"{verb} {_base(use.target) if use.name in _PATH_TOOLS else use.target}"
+def _sayable_target(use: ToolUse) -> str | None:
+    """The tool's target as a person would say it, or None when it can't be said."""
+    if not use.target:
+        return None
+    if use.name == "Bash":
+        return use.target if _PLAIN_COMMAND.fullmatch(use.target) else None
+    if use.name in _PATH_TOOLS:
+        return _base(use.target)
+    if use.name == "WebFetch":  # A URL read aloud is noise; its site is what a person says.
+        host = urlparse(use.target).hostname
+        return f"a page from {host}" if host else None
+    return use.target
+
+
+def _phrase(use: ToolUse, *, done: bool) -> str:
+    words = _TOOL_WORDS.get(use.name)
+    if words is None:
+        return f"{'used' if done else 'use'} {use.name}"
+    target = _sayable_target(use)
+    if target is None:
+        return words.did_alone if done else words.ask_alone
+    return f"{words.did if done else words.ask} {target}"
 
 
 def step_words(tools: Iterable[ToolUse]) -> str:
     """What a step did, for example "ran npm test, edited app.ts"."""
-    return ", ".join(_phrase(_STEP_VERBS, "used", use) for use in tools)
+    return ", ".join(_phrase(use, done=True) for use in tools)
 
 
 def permission_words(tool: str, target: str) -> str:
     """What Claude Code asks to do, for example "run npm test"."""
-    return _phrase(_ASK_VERBS, "use", ToolUse(tool, target))
+    return _phrase(ToolUse(tool, target), done=False)

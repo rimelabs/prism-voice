@@ -1,5 +1,7 @@
 """The task board (the one owner of task state) and the words Prism is given."""
 
+import pytest
+
 from prism_voice import wire
 from prism_voice.spoken import permission_words, spoken, step_words
 from prism_voice.tasks import Origin, PermissionAnswered, PermissionWaiting, TaskBoard, TaskState
@@ -110,6 +112,60 @@ def test_permission_waits_only_once_the_session_waits_on_the_person():
     assert "waiting for the user's OK" not in board.status_text()
 
 
+WAITING = wire.SessionState("waiting", "permission prompt")
+
+
+@pytest.mark.parametrize("waiting_first", [True, False], ids=["waiting-first", "request-first"])
+def test_a_prompt_is_announced_once_both_its_signals_are_in(waiting_first):
+    board = TaskBoard()
+    task = board.add_voice("look up Python 3.14")
+    board.turn_started(started("u1", task.id, "look up Python 3.14"))
+    asked = wire.Permission("WebSearch", "what's new in Python 3.14")
+    first, second = ((board.session_state, WAITING), (board.permission_asked, asked))
+    if not waiting_first:
+        first, second = second, first
+    assert first[0](first[1]) is None
+    assert board.permission is None
+    assert second[0](second[1]) == PermissionWaiting(
+        task=task, words="search the web for what's new in Python 3.14")
+
+
+def test_each_prompt_names_its_own_tool_when_the_session_waits_first():
+    # Claude Code's own order, in 98% of 297 logged prompts.
+    board = TaskBoard()
+    task = board.add_voice("add multiply")
+    board.turn_started(started("u1", task.id, "add multiply"))
+    for tool, target, words in (("Bash", "git log", "run git log"),
+                                ("WebSearch", "", "search the web"),
+                                ("Bash", "pytest -q", "run pytest -q")):
+        assert board.session_state(WAITING) is None
+        assert board.permission_asked(wire.Permission(tool, target)) == PermissionWaiting(
+            task=task, words=words)
+        assert board.session_state(wire.SessionState("busy", None)) == PermissionAnswered(task)
+
+
+def test_a_prompt_whose_tool_never_comes_is_announced_without_it():
+    board = TaskBoard()
+    assert board.session_state(WAITING) is None
+    pending = board.prompt_pending
+    assert board.prompt_timed_out(pending) == PermissionWaiting(task=None, words="use a tool")
+    # Its request, late, is this prompt's: the next prompt doesn't get it.
+    assert board.permission_asked(wire.Permission("Bash", "git log")) is None
+    board.session_state(wire.SessionState("busy", None))
+    assert board.session_state(WAITING) is None
+    assert board.permission_asked(wire.Permission("Bash", "make")) == PermissionWaiting(
+        task=None, words="run make")
+
+
+def test_a_request_the_session_never_waits_on_is_dropped():
+    board = TaskBoard()
+    assert board.permission_asked(wire.Permission("Bash", "git log")) is None
+    assert board.prompt_timed_out(board.prompt_pending) is None
+    assert board.session_state(WAITING) is None
+    assert board.permission_asked(wire.Permission("Bash", "make")) == PermissionWaiting(
+        task=None, words="run make")
+
+
 def test_other_waits_are_not_permission_prompts():
     board = TaskBoard()
     assert board.session_state(wire.SessionState("waiting", "dialog open")) is None
@@ -148,4 +204,14 @@ def test_step_and_permission_words():
                        wire.ToolUse("Grep", "TODO"))) == "edited app.ts, searched for TODO"
     assert step_words((wire.ToolUse("mcp__github__create_pr", ""),)) == "used mcp__github__create_pr"
     assert permission_words("Write", "/repo/notes.md") == "write notes.md"
-    assert permission_words("WebFetch", "https://example.com") == "fetch https://example.com"
+    assert permission_words("WebFetch", "https://example.com/a?b=c") == (
+        "fetch a page from example.com")
+
+
+def test_web_tools_are_named_as_a_person_would():
+    assert permission_words("WebSearch", "") == "search the web"
+    assert permission_words("WebSearch", "pytest fixtures") == "search the web for pytest fixtures"
+    assert permission_words("WebFetch", "") == "fetch a web page"
+    assert step_words((wire.ToolUse("WebSearch", ""),)) == "searched the web"
+    assert step_words((wire.ToolUse("WebFetch", "https://docs.python.org/3/"),)) == (
+        "fetched a page from docs.python.org")

@@ -369,7 +369,7 @@ function takeVoicePrompt(running: Bridge, text: string): string | null {
 function targetOf(input: unknown): string {
   if (typeof input !== 'object' || input === null) return ''
   const fields = input as Record<string, unknown>
-  for (const key of ['file_path', 'notebook_path', 'path', 'command', 'pattern', 'url', 'description']) {
+  for (const key of ['file_path', 'notebook_path', 'path', 'command', 'pattern', 'url', 'query', 'description']) {
     const value = fields[key]
     if (typeof value === 'string' && value !== '') return value.slice(0, 200)
   }
