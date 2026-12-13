@@ -131,8 +131,8 @@ class CallRecord:
         lines = []
         for request in reversed(self.requests):
             if request.state == TaskState.DONE.value:
-                said = f' You told them: "{request.outcome}"' if request.outcome else ""
-                lines.append(f'{when}: the user asked Claude Code: "{request.asked}".{said}')
+                said = f'; you told them: "{request.outcome}"' if request.outcome else ""
+                lines.append(f'{when}: the user asked Claude Code: "{request.asked}"{said}')
             else:
                 how = _UNFINISHED.get(request.state, "it didn't finish")
                 lines.append(f'{when}: left unfinished: "{request.asked}"; {how}.')
@@ -159,6 +159,8 @@ class ProjectMemory:
 
     def __post_init__(self) -> None:
         self.started = self.clock()
+        # What was there when the bridge started. This call's own record is written to the file
+        # but never told to Prism: the recap already tells a renewed conversation about it.
         self._calls: list[CallRecord] = []
         self._sessions: list[tuple[datetime, list[Exchange]]] = []
         self._notes: list[str] = []
@@ -184,8 +186,11 @@ class ProjectMemory:
         calls = [line for call in self._calls for line in call.lines(now)]
         if self.preference is not None:
             calls.append(_preference_line(self.preference))
+        # A voice request is a prompt in its session too: the call's line says it already.
+        asked = {_bare(request.asked) for call in self._calls for request in call.requests}
         sessions = [_exchange_line(exchange, when, now)
-                    for when, exchanges in self._sessions for exchange in exchanges]
+                    for when, exchanges in self._sessions for exchange in exchanges
+                    if _bare(clipped(exchange.prompt, REQUEST_CHARS)) not in asked]
         sections = [(CALLS_HEADER, calls), (SESSIONS_HEADER, sessions),
                     (INDEX_HEADER, self._notes)]
         return _fit(sections, room)
@@ -201,10 +206,9 @@ class ProjectMemory:
                                     chosen)
         if record is None:
             return
-        calls = [record] + [call for call in self._calls if call.started != record.started]
-        self._calls = calls[:KEPT_CALLS]
+        calls = [record, *self._calls][:KEPT_CALLS]
         _write_private(self._path(), json.dumps(
-            {"project": self.places.project, "calls": [asdict(call) for call in self._calls]},
+            {"project": self.places.project, "calls": [asdict(call) for call in calls]},
             indent=1))
 
     def _path(self) -> Path:
@@ -316,9 +320,9 @@ def _prompt_words(text: str) -> str:
 
 def _exchange_line(exchange: Exchange, when: datetime, now: datetime) -> str:
     asked = clipped(exchange.prompt, REQUEST_CHARS)
-    line = f'{_when(when, now)}, in Claude Code: the user asked: "{asked}".'
+    line = f'{_when(when, now)}, in Claude Code: the user asked: "{asked}"'
     if exchange.reply:
-        line += f' Claude Code answered: "{clipped(exchange.reply, REPLY_CHARS)}"'
+        line += f'; Claude Code answered: "{clipped(exchange.reply, REPLY_CHARS)}"'
     return line
 
 
@@ -373,6 +377,11 @@ def _preference_line(preference: Preference) -> str:
     chosen = [f"the voice {preference.voice}" if preference.voice else "",
               f"speed {preference.speed:g}" if preference.speed is not None else ""]
     return f"The user chose {' at '.join(part for part in chosen if part)}; you speak so now."
+
+
+def _bare(words: str) -> str:
+    """Words without case, punctuation or spacing, to tell whether two say the same."""
+    return " ".join(re.findall(r"[a-z0-9]+", words.lower()))
 
 
 def _when(moment: datetime | str, now: datetime) -> str:

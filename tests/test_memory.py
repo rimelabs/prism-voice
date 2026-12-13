@@ -4,6 +4,7 @@ Each test asserts what Prism receives: the instructions of its first session.upd
 note that opens the conversation, or the voice it starts with.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -107,9 +108,9 @@ async def test_prism_is_told_earlier_sessions_prompts_and_final_replies_and_clau
     assert memory_block(instructions) == (
         f"{HEADER}\n"
         f"{SESSIONS_HEADER}\n"
-        '- Today, in Claude Code: the user asked: "add unit conversions feet to meters". Claude '
+        '- Today, in Claude Code: the user asked: "add unit conversions feet to meters"; Claude '
         'Code answered: "Added feet to meters, with a test."\n'
-        '- 2 days ago, in Claude Code: the user asked: "add a divide function". Claude Code '
+        '- 2 days ago, in Claude Code: the user asked: "add a divide function"; Claude Code '
         'answered: "Added divide: It refuses division by zero."\n'
         f"{INDEX_HEADER}\n"
         "- Calculator rounds to 2 places — the user asked for it")
@@ -117,6 +118,9 @@ async def test_prism_is_told_earlier_sessions_prompts_and_final_replies_and_clau
 
 async def test_a_call_is_remembered_and_told_to_prism_at_the_next_prism(monkeypatch, tmp_path):
     where = places(tmp_path)
+    # The call's session: its voice request is a prompt there too, and is told once.
+    write_session(where.transcript.parent, 1, [
+        entry("user", "add a multiply function"), entry("assistant", text("Added multiply."))])
     async with running_call(monkeypatch, tmp_path, memory=where) as call:
         await voice_task(call, "add a multiply function", "call_1", "u1")
         call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Added multiply.",
@@ -145,14 +149,15 @@ async def test_a_call_is_remembered_and_told_to_prism_at_the_next_prism(monkeypa
         f"{CALLS_HEADER}\n"
         '- Today, by voice: left unfinished: "write a README"; it was stopped before it '
         "finished.\n"
-        '- Today, by voice: the user asked Claude Code: "add a multiply function". You told '
+        '- Today, by voice: the user asked Claude Code: "add a multiply function"; you told '
         'them: "Multiply is in, and its test passes."\n'
         "- The user chose the voice lyra at speed 1.1; you speak so now.")
     assert (session["voice"], session["speed"]) == ("lyra", 1.1)
     assert greeting == GREETING_INSTRUCTION
 
 
-async def test_a_pause_writes_the_call_down_before_it_ends(monkeypatch, tmp_path):
+async def test_a_pause_writes_the_call_down_and_the_resumed_call_is_not_told_it_as_earlier(
+        monkeypatch, tmp_path):
     where = places(tmp_path)
     async with running_call(monkeypatch, tmp_path, memory=where) as call:
         await voice_task(call, "add a power function", "call_1", "u1")
@@ -163,6 +168,14 @@ async def test_a_pause_writes_the_call_down_before_it_ends(monkeypatch, tmp_path
         await call.page.wait_for(lambda m: m.get("state") == "paused")
         stored = json.loads((where.store / "memory" / "-work-calc.json").read_text())
         assert [r["asked"] for r in stored["calls"][0]["requests"]] == ["add a power function"]
+
+        call.desk.on_plugin_event(wire.Typed("what's next?"))  # Resumes the call.
+        async with asyncio.timeout(3):
+            while len(call.connections) < 2:
+                await asyncio.sleep(0.02)
+        await call.connections[1].next_sent("session.update")
+        # The recap note tells the renewed conversation about this call; memory doesn't.
+        assert HEADER not in call.connections[1].settings["instructions"]
 
 
 async def test_the_memory_and_the_sessions_history_share_one_budget_cut_at_whole_lines(
@@ -200,8 +213,7 @@ async def test_the_memory_and_the_sessions_history_share_one_budget_cut_at_whole
     bullets = [line for line in block.splitlines() if line.startswith("- ")]
     # Every line whole: no line was cut short, each ends as it was written.
     assert "…" not in block
-    assert all(re.search(r'(passes|outcome \d|y")\.?"?$|calculator$', line) for line in bullets), \
-        bullets
+    assert all(re.search(r'(outcome \d|y)"$|calculator$', line) for line in bullets), bullets
     # Newest first in each section, and each section has its share.
     assert '"call 5 request 5' in bullets[0]
     assert not any("call 1 " in line for line in bullets)
