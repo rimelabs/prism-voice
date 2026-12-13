@@ -6,7 +6,9 @@ are not enough when they answer Prism: "Yes." to Prism's own "Want me to commit 
 reached Claude Code as "Yes." and it did nothing. So Prism's lines go too, labelled as the
 voice assistant's own words. Prism's sentences about where Claude Code is ("Claude Code is on
 it.", "…waiting for your OK in the terminal…") are left out: they tell Claude Code nothing. A
-request where only the user spoke stays as it was: their words, one a line.
+request where only the user spoke stays as it was: their words, one a line. Both delegation
+modes send this; in tool mode, Prism's own wording of the request goes after it, unless it is
+just the user's words.
 
 Lines keep the order in which they started, not the order their text came in: a user's
 transcript often arrives after Prism has begun to answer it. A user line opens when their
@@ -45,6 +47,7 @@ STATUS_SENTENCES = (HANDOFF_LINE, "Let me check on that.", WAITING_FOR_OK, STILL
 FILLER_CHARS = 12  # "Ah." "Got it." "Sure thing." Left alone beside a status sentence: dropped.
 VOICE_HEADER = ("By voice. What the user and the voice assistant said since the last request, "
                 "oldest first. The voice assistant's lines are its own words, not the user's:")
+HANDED_OVER_AS = "The voice assistant handed this over as:"
 
 
 class Speaker(Enum):
@@ -74,20 +77,32 @@ class Said:
         """The user's lines, one a line: how the request is named to the user and to Prism."""
         return "\n".join(line.text or "" for line in self.lines if line.speaker is Speaker.USER)
 
-    def prompt(self, offered: str | None) -> str:
-        """What Claude Code receives. `offered`: its suggested next prompt, if Prism offered it."""
+    def prompt(self, offered: str | None, handed_over: str | None = None) -> str:
+        """What Claude Code receives. `offered`: its suggested next prompt, if Prism offered it.
+        `handed_over`: the request as Prism worded it, in tool mode; it goes too unless it is
+        just the user's words, and alone if the user's words weren't heard."""
+        handed = ""
+        if handed_over and _bare_words(handed_over) != _bare_words(self.user_words):
+            handed = f'{HANDED_OVER_AS} "{handed_over}"'
+        if not self.lines:
+            return handed_over or ""
         if not any(line.speaker is Speaker.ASSISTANT for line in self.lines):
-            if offered is None:
-                return self.user_words
-            return (f'The user was offered your suggested next prompt, "{offered}", and '
-                    f'said:\n{self.user_words}')
+            said = self.user_words if offered is None else (
+                f'The user was offered your suggested next prompt, "{offered}", and '
+                f'said:\n{self.user_words}')
+            return "\n".join(part for part in (said, handed) if part)
         lines = "\n".join(f"{line.speaker.value}: {line.text}" for line in self.lines)
         offer = (f'The user was offered your suggested next prompt, "{offered}".\n'
                  if offered is not None else "")
-        return f"{offer}{VOICE_HEADER}\n{lines}"
+        return "\n".join(part for part in (f"{offer}{VOICE_HEADER}\n{lines}", handed) if part)
 
 
 NOTHING_SAID = Said(())
+
+
+def _bare_words(words: str) -> str:
+    """Words without case, punctuation or spacing, to tell whether two say the same."""
+    return re.sub(r"[\W_]+", " ", words).strip().lower()
 
 
 class Conversation:

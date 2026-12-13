@@ -375,13 +375,29 @@ class Desk:
         request.socket = socket
         request.deadline = asyncio.get_running_loop().call_later(
             self.settings.answer_by_s, self._deadline_passed, request)
+        await self._send_with_follow_on(request, said, offered, request_number)
+
+    async def _take_tool_request(self, request: VoiceRequest, request_number: int) -> None:
+        """Tool mode's hand-off: what was said goes to Claude Code as in client mode, with
+        Prism's own wording of the request, which also names the task."""
+        said = await self.conversation.take(self.settings.transcript_wait_s)
+        offered, self._offered = self._offered, None
+        handed_over = request.task.request
+        self.board.set_prompt(request.task, said.prompt(offered, handed_over))
+        await self._send_with_follow_on(request, said, offered, request_number, handed_over)
+
+    async def _send_with_follow_on(self, request: VoiceRequest, said: Said, offered: str | None,
+                                   request_number: int, handed_over: str | None = None) -> None:
+        """Sends a voice request to Claude Code once the user is done with it: words they say
+        right after the hand-off join it."""
         more = await self.conversation.follow_on(request_number, self.settings.follow_on_s,
                                                  self.announcer.is_quiet)
         if request.task.state is TaskState.DROPPED:
-            return  # Stopped while it waited; the stop settled its delegation.
+            return  # Stopped while it waited; the stop settled its delegation, if any.
         if more.user_words:
             said = Said(said.lines + more.lines)
-            self.board.add_to_request(request.task, more.user_words, said.prompt(offered))
+            self.board.add_to_request(request.task, more.user_words,
+                                      said.prompt(offered, handed_over))
             self.log("desk", "follow_on", task=request.task.id, text=more.user_words)
         self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text()))
 
@@ -399,11 +415,6 @@ class Desk:
         task = self.board.add_voice(text, prompt)
         request = VoiceRequest(task, delivery)
         self._requests[task.id] = request
-        return request
-
-    def _submit(self, text: str, delivery: Delivery) -> VoiceRequest:
-        request = self._queue(text, delivery)
-        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text()))
         return request
 
     def _deadline_passed(self, request: VoiceRequest) -> None:
@@ -458,8 +469,9 @@ class Desk:
             text = str(arguments.get("request") or "").strip()
             if not text:
                 return "Nothing went to Claude Code: the request was empty. Ask the user."
-            self._offered = None  # Prism's own words for the request carry what it offered.
-            self._submit(text, Delivery.ANNOUNCE)
+            # Queued now, so a check or a stop sees it; sent once what was said is in.
+            request = self._queue(text, Delivery.ANNOUNCE)
+            self._spawn(self._take_tool_request(request, self.conversation.cut()))
             return json.dumps({"status": "pending", "message": (
                 "Claude Code is working on it. Its result will be told to you when it is done.")})
         return f"There is no tool named {name}."
@@ -607,8 +619,23 @@ _SHOWN_AS = {Link.CONNECTING: wire.Voice.CONNECTING, Link.LIVE: wire.Voice.LISTE
              Link.PAUSED: wire.Voice.PAUSED, Link.CLOSED: wire.Voice.CLOSED}
 
 
+# Tools whose reply Prism isn't asked to go on with: their filler, the hand-off line, said all
+# there is until the result. Asked to go on, Prism added "I'll let you know as soon as I have
+# the answer." to every hand-off, or guessed how long the work would take.
+SAID_BY_FILLER = {"call_claude_code"}
+
+
+@dataclass(eq=False)
+class ToolRound:
+    """One reply's tool calls."""
+
+    calls: list[asyncio.Task[None]] = field(default_factory=list)
+    goes_on: bool = False  # Whether Prism goes on with the reply once the outputs are in.
+
+
 class ToolRounds:
-    """Answers each client tool call as it arrives; continues the reply once its round ends."""
+    """Answers each client tool call as it arrives; continues the reply once its round ends,
+    unless the round only handed work to Claude Code."""
 
     def __init__(self, session: r.RealtimeSession,
                  answer: Callable[[str, dict[str, Any]], Awaitable[str]],
@@ -616,17 +643,18 @@ class ToolRounds:
         self.session = session
         self.answer = answer
         self.log = log
-        self._calls: dict[str, list[asyncio.Task[None]]] = {}
+        self._open: dict[str, ToolRound] = {}  # By response id.
         self._rounds: set[asyncio.Task[None]] = set()
 
     def on_call(self, call: r.ToolCall) -> None:
-        work = asyncio.create_task(self._answer(call))
-        self._calls.setdefault(call.call.response_id, []).append(work)
+        tool_round = self._open.setdefault(call.call.response_id, ToolRound())
+        tool_round.calls.append(asyncio.create_task(self._answer(call)))
+        tool_round.goes_on = tool_round.goes_on or call.name not in SAID_BY_FILLER
 
     def on_response_ended(self, ended: r.ResponseEnded) -> None:
-        calls = self._calls.pop(ended.response.response_id, None)
-        if calls:
-            closing = asyncio.create_task(self._close_round(ended, calls))
+        tool_round = self._open.pop(ended.response.response_id, None)
+        if tool_round is not None:
+            closing = asyncio.create_task(self._close_round(ended, tool_round))
             self._rounds.add(closing)
             closing.add_done_callback(self._rounds.discard)
 
@@ -642,9 +670,9 @@ class ToolRounds:
         except RimeError as error:
             self.log("prism", "tool.output.failed", call_id=call.call.call_id, error=str(error))
 
-    async def _close_round(self, ended: r.ResponseEnded, calls: list[asyncio.Task[None]]) -> None:
-        await asyncio.gather(*calls, return_exceptions=True)
-        if ended.status != "completed":
+    async def _close_round(self, ended: r.ResponseEnded, tool_round: ToolRound) -> None:
+        await asyncio.gather(*tool_round.calls, return_exceptions=True)
+        if ended.status != "completed" or not tool_round.goes_on:
             return
         try:
             await self.session.continue_reply(ended.response)
