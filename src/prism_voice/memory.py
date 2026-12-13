@@ -96,7 +96,7 @@ class Request:
 class CallRecord:
     """One call, as the memory file keeps it."""
 
-    started: str  # ISO time the bridge started: the call's key.
+    started: str  # ISO time the bridge started, to the millisecond: the call's key.
     ended: str
     requests: tuple[Request, ...] = ()
     offered: str = ""  # Claude Code's suggested next step, offered and not taken.
@@ -116,7 +116,7 @@ class CallRecord:
         chosen = chosen or Preference()
         if not requests and not offered and chosen == Preference():
             return None
-        return cls(started.isoformat(timespec="seconds"), ended.isoformat(timespec="seconds"),
+        return cls(_key(started), ended.isoformat(timespec="seconds"),
                    requests, clipped(offered or "", REQUEST_CHARS), chosen.voice, chosen.speed)
 
     @classmethod
@@ -172,15 +172,23 @@ class ProjectMemory:
         self.places = places
         self.clock = clock
         self.started = clock()
-        # What was there when the bridge started. This call's own record is written to the file
-        # but never told to Prism: the recap already tells a renewed conversation about it.
+        # What was there when the bridge started, or last took the voice back. This call's own
+        # record is written to the file but never told to Prism: the recap already tells a
+        # renewed conversation about it.
         self._calls: list[CallRecord] = []
         self._sessions: list[EarlierSession] = []
         self._notes: list[str] = []
-        if places is not None:
-            self._calls = _read_calls(self._path(), places.project)
-            self._sessions = _earlier_sessions(places.transcript)
-            self._notes = _index_lines(places.claude_memory)
+        self.reload()
+
+    def reload(self) -> None:
+        """Reads what is remembered again: after another session had the voice, its call is
+        an earlier call too."""
+        if self.places is None:
+            return
+        self._calls = [call for call in _read_calls(self._path(), self.places.project)
+                       if call.started != _key(self.started)]
+        self._sessions = _earlier_sessions(self.places.transcript)
+        self._notes = _index_lines(self.places.claude_memory)
 
     @property
     def preference(self) -> Preference | None:
@@ -221,7 +229,11 @@ class ProjectMemory:
                                     chosen)
         if record is None:
             return
-        calls = [record, *self._calls][:KEPT_CALLS]
+        # The file as it is now, not as it was read: another session's call may have been
+        # written since.
+        others = [call for call in _read_calls(self._path(), self.places.project)
+                  if call.started != record.started]
+        calls = [record, *others][:KEPT_CALLS]
         _write_private(self._path(), json.dumps(
             {"project": self.places.project, "calls": [asdict(call) for call in calls]},
             indent=1))
@@ -391,6 +403,10 @@ def _preference_line(preference: Preference) -> str:
     chosen = [f"the voice {preference.voice}" if preference.voice else "",
               f"speed {preference.speed:g}" if preference.speed is not None else ""]
     return f"The user chose {' at '.join(part for part in chosen if part)}; you speak so now."
+
+
+def _key(started: datetime) -> str:
+    return started.isoformat(timespec="milliseconds")
 
 
 def _bare(words: str) -> str:

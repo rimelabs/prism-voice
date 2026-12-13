@@ -4,7 +4,8 @@
     GET /<token>/<file>      its script, style and mic worklet
     GET /<token>/ws          the call: mic PCM16 frames up (binary), JSON both ways
 
-One page at a time: a second one is told a call is open and closed.
+One page at a time: a second one is told a call is open and closed. When another session takes
+the voice (handover.py), the page is told so and closed; its token is not the new bridge's.
 
 Only requests to a loopback name are served (Host localhost, 127.0.0.1 or [::1], any port, so a
 port forwarded by VS Code or ssh -L works): a site that rebinds its DNS name to 127.0.0.1 still
@@ -95,6 +96,7 @@ class Bridge:
         self.log = log
         self.token = token
         self._call: asyncio.Task[None] | None = None
+        self._call_page: WebPage | None = None  # The page of the call that runs, if one does.
         self._rime: Rime | None = None
 
     def app(self) -> web.Application:
@@ -128,6 +130,7 @@ class Bridge:
                 return ws
             # The call runs in its own task, so aiohttp cancelling this handler when the page
             # goes can't cut its cleanup short.
+            self._call_page = page
             self._call = asyncio.create_task(self._run_call(page))
             await asyncio.shield(self._call)
         finally:
@@ -147,6 +150,22 @@ class Bridge:
             await VoiceCall(self.settings, self.desk, page, self._rime, self.log).run()
         finally:
             self.log("bridge", "call.end")
+
+    async def end_call(self, notice: str) -> None:
+        """Ends the page's call, if one runs, as when the page leaves: Prism's conversation
+        closes and the call's memory is written. The page is told why first, and closed."""
+        call, page = self._call, self._call_page
+        if call is None or call.done() or page is None:
+            return
+        page.show({"type": "status", "state": "moved", "detail": notice})
+        await page.flush(1.0)
+        await page.ws.close()
+        try:
+            async with asyncio.timeout(10):
+                await asyncio.shield(call)
+        except TimeoutError:
+            call.cancel()
+            self.log("bridge", "call.end.timeout")
 
     async def close(self) -> None:
         if self._call is not None:

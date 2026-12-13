@@ -1,0 +1,197 @@
+"""One voice per machine: the bridge that has it serves the voice page; /prism in another
+session takes it over, and /prism back here takes it back.
+
+Each /prism session runs its own bridge, page, mic and Prism call. Two at once can't share the
+port, and on two ports both pages would hear the mic and both Prisms could answer. So bridges
+find each other through a Unix socket in the user's runtime folder (mode 700: only this user's
+bridges can ask), and a bridge asks the one that has the voice to hand it over before it binds
+its port. VoiceHandover owns where this bridge stands:
+
+    TAKING ──the holder handed over, or there was none──► (port bound) HOLDING
+    TAKING ──the port is held by something that isn't a bridge──► PORT_TAKEN
+    HOLDING ──another bridge asks──► HANDING_OVER
+    HANDING_OVER ──call ended, memory written, port released──► HANDED_OVER
+    HANDED_OVER, PORT_TAKEN ──/prism in this session──► TAKING
+
+The holder answers only once its call has ended and its memory record is written, so a bridge
+in the same project that reads memory after the answer sees that call.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import stat
+import tempfile
+from collections.abc import Awaitable, Callable, Mapping
+from enum import Enum
+from pathlib import Path
+
+from aiohttp import web
+
+SOCKET_NAME = "voice.sock"
+ASK = {"type": "hand over"}
+HANDED_OVER_REPLY = {"type": "handed over"}
+NOT_HOLDING_REPLY = {"type": "not holding"}
+# The holder ends its call first: Prism's close takes up to a few seconds.
+HANDOVER_WAIT_S = 15.0
+BIND_TRIES = 20  # Right after a handover the port is free; this covers a slow close.
+BIND_RETRY_S = 0.1
+
+
+class Holding(Enum):
+    TAKING = "asking the bridge that has the voice to hand it over, then binding the port"
+    HOLDING = "this bridge has the voice: its page is served on the port"
+    HANDING_OVER = "another bridge asked: the call ends, memory is written, the port goes"
+    HANDED_OVER = "another session has the voice; /prism here takes it back"
+    PORT_TAKEN = "the port is held by something that isn't a bridge; /prism here tries again"
+
+
+class PortTaken(Exception):
+    """The port is held by something that didn't hand it over: another program, or a bridge
+    too old to know about handing over."""
+
+    def __init__(self, port: int, error: OSError):
+        super().__init__(f"port {port}: {error}")
+        self.port = port
+        self.notice = (f"Port {port} is in use by another program, or by an older prism-voice. "
+                       "Close it, or set another port in /config (prism-voice, Port).")
+
+
+def handover_folder(environ: Mapping[str, str]) -> Path:
+    """Where this user's bridges meet: PRISM_VOICE_RUNTIME_DIR (tests), else the user's
+    runtime folder, else a folder of the user's own under the temp folder."""
+    if explicit := environ.get("PRISM_VOICE_RUNTIME_DIR", "").strip():
+        return Path(explicit)
+    if runtime := environ.get("XDG_RUNTIME_DIR", "").strip():
+        return Path(runtime) / "prism-voice"
+    return Path(tempfile.gettempdir()) / f"prism-voice-{os.getuid()}"
+
+
+class VoiceHandover:
+    """This bridge's hold on the machine's one voice: its page's port, and the socket other
+    bridges ask it on."""
+
+    def __init__(self, folder: Path, port: int, log: Callable[..., None]):
+        self.folder = folder
+        self.port = port
+        self.log = log
+        self.holding = Holding.TAKING
+        self._site: web.TCPSite | None = None
+        self._asks: asyncio.Server | None = None
+        self._give_up: Callable[[], Awaitable[None]] | None = None
+
+    @property
+    def _socket(self) -> Path:
+        return self.folder / SOCKET_NAME
+
+    # --- Taking the voice --------------------------------------------------------------------
+    async def ask_holder(self) -> bool:
+        """Asks the bridge that has the voice, if any, to hand it over; True once it has: its
+        call has ended, its memory is written and its port is free."""
+        self.holding = Holding.TAKING
+        if not self._folder_is_private():
+            return False
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(str(self._socket)), 2.0)
+        except (OSError, TimeoutError):
+            return False  # Nobody has it, or a bridge that died left its socket behind.
+        try:
+            writer.write((json.dumps(ASK) + "\n").encode())
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), HANDOVER_WAIT_S)
+            handed = _message(line) == HANDED_OVER_REPLY
+        except (OSError, TimeoutError) as error:
+            self.log("handover", "ask.failed", error=repr(error))
+            handed = False
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+        self.log("handover", "asked", handed_over=handed)
+        return handed
+
+    async def hold(self, runner: web.AppRunner, give_up: Callable[[], Awaitable[None]],
+                   after_handover: bool) -> int:
+        """Binds the port and listens for other bridges' asks; the port bound. give_up ends
+        this bridge's call and writes its memory, when another bridge asks for the voice."""
+        self._give_up = give_up
+        tries = BIND_TRIES if after_handover else 1
+        for attempt in range(tries):
+            site = web.TCPSite(runner, "127.0.0.1", self.port)
+            try:
+                await site.start()
+                break
+            except OSError as error:
+                if attempt == tries - 1:
+                    self.holding = Holding.PORT_TAKEN
+                    raise PortTaken(self.port, error) from None
+                await asyncio.sleep(BIND_RETRY_S)
+        self._site = site
+        await self._listen()
+        self.holding = Holding.HOLDING
+        port = site._server.sockets[0].getsockname()[1]  # The port 0 became.
+        self.log("handover", "holding", port=port)
+        return port
+
+    async def _listen(self) -> None:
+        if not self._folder_is_private():
+            self.log("handover", "unshared", folder=str(self.folder))
+            return
+        with contextlib.suppress(FileNotFoundError):
+            self._socket.unlink()  # The last holder's, or one a dead bridge left.
+        self._asks = await asyncio.start_unix_server(self._answer, path=str(self._socket))
+        os.chmod(self._socket, 0o600)
+
+    def _folder_is_private(self) -> bool:
+        """The folder exists, is this user's, and no one else can enter it."""
+        try:
+            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = os.lstat(self.folder)
+        except OSError:
+            return False
+        return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077)
+
+    # --- Handing it over ---------------------------------------------------------------------
+    async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await asyncio.wait_for(reader.readline(), 5.0)
+            if _message(line) != ASK or self.holding is not Holding.HOLDING:
+                writer.write((json.dumps(NOT_HOLDING_REPLY) + "\n").encode())
+                return
+            self.holding = Holding.HANDING_OVER
+            self.log("handover", "asked.by_another")
+            assert self._give_up is not None
+            try:
+                await self._give_up()
+            except Exception as error:  # The user asked for the voice there: it goes anyway.
+                self.log("handover", "give_up.failed", error=repr(error))
+            await self.release()
+            self.holding = Holding.HANDED_OVER
+            writer.write((json.dumps(HANDED_OVER_REPLY) + "\n").encode())
+            await writer.drain()
+            self.log("handover", "handed_over")
+        except (OSError, TimeoutError) as error:
+            self.log("handover", "answer.failed", error=repr(error))
+        finally:
+            writer.close()
+
+    async def release(self) -> None:
+        """Frees the port and stops listening for asks."""
+        if self._asks is not None:
+            self._asks.close()  # Unlinks the socket, unless another holder's replaced it.
+            self._asks = None
+        if self._site is not None:
+            await self._site.stop()
+            self._site = None
+
+
+def _message(line: bytes) -> dict | None:
+    with contextlib.suppress(ValueError):
+        value = json.loads(line)
+        return value if isinstance(value, dict) else None
+    return None

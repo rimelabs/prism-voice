@@ -220,6 +220,7 @@ class Voice(StrEnum):
     LISTENING = "listening"
     SPEAKING = "speaking"  # The page is playing Prism's reply.
     PAUSED = "paused"  # Prism closed the idle call and nothing runs; speech or work resumes it.
+    MOVED = "moved"  # /prism in another session took the voice; /prism here takes it back.
     CLOSED = "closed"  # Prism refused or failed, or the bridge can't run; `notice` says why.
 
 

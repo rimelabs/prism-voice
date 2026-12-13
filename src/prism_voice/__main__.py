@@ -16,6 +16,7 @@ Settings come from the environment the plugin sets:
   PRISM_VOICE_CLAUDE_MEMORY Claude Code's memory index (MEMORY.md) for the project, if any
   PRISM_VOICE_DATA_DIR      where logs, the call memory and the app window's profile go
   PRISM_VOICE_LOG_DIR       where the JSONL event log goes, if not under the data folder
+  PRISM_VOICE_RUNTIME_DIR   where this user's bridges meet to hand the voice over (tests)
   PRISM_VOICE_NO_WINDOW     set to open no window (tests)
   RIME_API_KEY              the Rime API key; needed only for Rime's hosted Prism (*.rime.ai)
 
@@ -38,6 +39,7 @@ from aiohttp import web
 from . import wire
 from .call import PRODUCTION_URL, CallSettings, Desk
 from .eventlog import EventLog
+from .handover import Holding, PortTaken, VoiceHandover, handover_folder
 from .memory import MemoryPlaces
 from .server import Bridge
 from .view import Panel
@@ -120,34 +122,80 @@ def rime_key_for(settings: CallSettings) -> str | None:
     return None if is_rime_hosted else "local"
 
 
+MOVED_PAGE_NOTICE = ("Voice moved to another Claude Code session. Run /prism here to take it "
+                     "back.")
+
+
+class PageService:
+    """The voice page this bridge serves while it has the machine's one voice: taking the
+    voice, showing the page, giving the voice up when another session asks, and taking it
+    back on /prism. VoiceHandover says where the bridge stands."""
+
+    def __init__(self, handover: VoiceHandover, runner: web.AppRunner, bridge: Bridge,
+                 desk: Desk, settings: CallSettings, log: EventLog):
+        self.handover = handover
+        self.runner = runner
+        self.bridge = bridge
+        self.desk = desk
+        self.settings = settings
+        self.log = log
+        self.url = ""
+
+    async def take(self, after_handover: bool) -> bool:
+        """Binds the port and shows the page; False, with the band saying why, if the port is
+        held by something that won't hand it over."""
+        try:
+            port = await self.handover.hold(self.runner, self.give_up, after_handover)
+        except PortTaken as taken:
+            self.log("bridge", "port.busy", port=taken.port, error=str(taken))
+            self.desk.panel.call(wire.Voice.CLOSED, taken.notice)
+            return False
+        # localhost, not 127.0.0.1: the name a forwarded port is opened under too.
+        self.url = f"http://localhost:{port}/{self.bridge.token}/"
+        self.log("bridge", "ready", port=port, prism=self.settings.prism_url,
+                 delegation=self.settings.delegation.value, log=str(self.log.path))
+        show_page(self.url, self.desk.panel)
+        self.desk.panel.call(wire.Voice.WAITING_FOR_PAGE)  # Taken back: no longer moved.
+        return True
+
+    async def give_up(self) -> None:
+        """Another session asked for the voice: this call ends, as if its page had left, and
+        its memory record is written before the port goes. Work Claude Code is doing goes on,
+        and its results wait for this session to have the voice again."""
+        await self.bridge.end_call(MOVED_PAGE_NOTICE)
+        self.desk.remember_call()  # Also when no call ran, or it was cut off: nothing else would.
+        self.desk.panel.call(wire.Voice.MOVED)
+
+    async def open(self) -> None:
+        """/prism again in this session: shows the page, or takes the voice back."""
+        if self.handover.holding is Holding.HOLDING:
+            show_page(self.url, self.desk.panel)
+        elif self.handover.holding in (Holding.HANDED_OVER, Holding.PORT_TAKEN):
+            handed_over = await self.handover.ask_holder()
+            # Read again: the call that had the voice meanwhile is an earlier call now.
+            self.desk.memory.reload()
+            await self.take(handed_over)
+
+
 async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> int:
     """Serves the voice page until stdin closes or the user ends the call by voice; the exit
     status. An exit the plugin didn't ask for leaves the band saying voice stopped, and why."""
     log = EventLog(settings.log_dir, "bridge")
+    handover = VoiceHandover(handover_folder(os.environ), port_from(os.environ), log)
+    # Whoever has the voice hands it over first. It writes its memory record before it answers,
+    # so in the same project the Desk below reads that call as an earlier one.
+    handed_over = await handover.ask_holder()
     desk = Desk(settings, plugin, log)
     bridge = Bridge(settings, desk, rime_key=rime_key, log=log, token=secrets.token_urlsafe(16))
     runner = web.AppRunner(bridge.app(), access_log=None)
     await runner.setup()
-    port = port_from(os.environ)
-    try:
-        site = web.TCPSite(runner, "127.0.0.1", port)
-        await site.start()
-    except OSError as error:
-        log("bridge", "port.busy", port=port, error=str(error))
-        desk.panel.call(wire.Voice.CLOSED, (
-            f"Port {port} is in use, maybe by /prism in another session. Close that, or set "
-            "another port in /config (prism-voice, Port)."))
+    pages = PageService(handover, runner, bridge, desk, settings, log)
+    if not await pages.take(handed_over):
         await runner.cleanup()
         await desk.close()
         log.close()
         return 2
-    port = site._server.sockets[0].getsockname()[1]
-    # localhost, not 127.0.0.1: the name a forwarded port is opened under too.
-    url = f"http://localhost:{port}/{bridge.token}/"
-    log("bridge", "ready", port=port, prism=settings.prism_url,
-        delegation=settings.delegation.value, log=str(log.path))
-    show_page(url, desk.panel)
-    events = asyncio.create_task(read_events(desk, url, log))
+    events = asyncio.create_task(read_events(desk, pages, log))
     ended = asyncio.create_task(desk.ended.wait())
     try:
         await asyncio.wait({events, ended}, return_when=asyncio.FIRST_COMPLETED)
@@ -156,6 +204,7 @@ async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> 
             task.cancel()
         await asyncio.gather(events, ended, return_exceptions=True)
         await bridge.close()
+        await handover.release()
         await desk.close()
         await runner.cleanup()
         log("bridge", "exit")
@@ -168,7 +217,7 @@ def show_page(url: str, panel: Panel) -> None:
     panel.page_served(url, REACH_BY_WINDOW.get(how, wire.Reach.LINK))
 
 
-async def read_events(desk: Desk, url: str, log) -> None:
+async def read_events(desk: Desk, pages: PageService, log) -> None:
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=1 << 22)
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
@@ -180,7 +229,7 @@ async def read_events(desk: Desk, url: str, log) -> None:
             print(f"prism-voice: refused a line from the plugin: {error}", file=sys.stderr)
             continue
         if isinstance(event, wire.OpenWindow):
-            show_page(url, desk.panel)
+            await pages.open()
         else:
             desk.on_plugin_event(event)
 

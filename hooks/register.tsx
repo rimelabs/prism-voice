@@ -74,8 +74,13 @@ export const register: Register = (on, options) => {
       return { text: 'Prism voice stopped.' }
     }
     if (bridge !== undefined) {
+      const moved = (await read($, band))?.voice === 'moved'
       await send($, { type: 'open' })
-      return { text: 'Prism voice is running; its controls are above the prompt.' }
+      return {
+        text: moved
+          ? 'Taking the voice back from the other session. Its controls are above the prompt.'
+          : 'Prism voice is running; its controls are above the prompt.',
+      }
     }
     await startBridge($, options)
     return { text: 'Starting Prism voice. Its controls are above the prompt.' }
@@ -199,6 +204,8 @@ function voiceLine(shown: PrismVoiceBand): string {
       return `Prism: ${shown.voice}${shown.muted ? ' (mic muted)' : ''}`
     case 'paused':
       return shown.muted ? 'Prism: paused (mic muted; unmute and speak to resume)' : 'Prism: paused, speak to resume'
+    case 'moved':
+      return 'Prism: voice moved to another session. /prism here takes it back.'
     case 'closed':
       return `Prism: ${shown.notice}`
     case 'stopped':

@@ -1,8 +1,11 @@
 import asyncio
+import shutil
+import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
 from fakes import FakePage, FakePlugin, FakePrism
 from rimelabs_sdk import Rime
 from rimelabs_sdk.realtime import _client as realtime_client
@@ -67,3 +70,13 @@ async def running_call(monkeypatch, tmp_path, clock=None, before_call=(), **over
                 await runner
             await desk.close()
             log.close()
+
+
+@pytest.fixture(autouse=True)
+def own_handover_folder(monkeypatch):
+    """Each test's bridges meet in a folder of their own, never in the user's runtime folder,
+    where a real /prism session may hold the voice. Short: a Unix socket path has a limit."""
+    folder = tempfile.mkdtemp(prefix="pv-", dir="/tmp")
+    monkeypatch.setenv("PRISM_VOICE_RUNTIME_DIR", folder)
+    yield Path(folder)
+    shutil.rmtree(folder, ignore_errors=True)

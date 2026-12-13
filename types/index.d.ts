@@ -3,7 +3,7 @@
  * work (src/prism_voice/wire.py, View), or `stopped` once the bridge has exited on its own.
  */
 export type PrismVoiceBand = {
-  voice: 'waiting for page' | 'connecting' | 'listening' | 'speaking' | 'paused' | 'closed' | 'stopped'
+  voice: 'waiting for page' | 'connecting' | 'listening' | 'speaking' | 'paused' | 'moved' | 'closed' | 'stopped'
   muted: boolean
   work: 'idle' | 'working' | 'confirm'
   task: string

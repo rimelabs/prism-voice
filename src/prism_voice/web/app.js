@@ -56,6 +56,13 @@ function onStatus(m) {
     over = true;
     setStatus(m.detail);
     callOver();
+  } else if (m.state === "moved") {
+    // /prism in another session has the voice. Its page is a new one under its own token, so
+    // nothing of this call carries over; this window closes if the browser lets it.
+    over = true;
+    setStatus(m.detail);
+    callOver();
+    window.close();
   } else if (m.state === "paused") {
     // The mic keeps sending: the bridge resumes the call when it hears speech.
     setStatus(m.detail || "Paused. Speak to resume.");

@@ -72,6 +72,7 @@ Claude Code: working on "add a test for the date parser"
 - In a new session, "What did we do last time?" or "Where were we?" gets a short answer from
   Prism's [memory](#memory) of the project. For details, it asks Claude Code.
 - `/prism off` ends voice. `/prism` while it runs opens the window again.
+- One voice per computer: `/prism` in another session [takes it over](#one-voice-per-computer).
 - During a long task, Prism says how it's going every 5 minutes if nobody speaks. The
   Progress lines option turns that off.
 - When nothing runs for 5 minutes, the call pauses: the band says "paused, speak to resume".
@@ -101,6 +102,22 @@ For `/home/you/myproject` that is
 to forget the calls. To turn memory off, set Memory to off in `/plugin configure
 prism-voice@prism-voice`: nothing is read or written, and Prism knows only the call and the
 session, as before.
+
+## One voice per computer
+
+Only one session listens at a time. `/prism` in a second session takes the voice from the
+first, even an idle one, so a session you forgot about never blocks the port:
+
+1. The first session's call ends as if you had hung up. Its Prism conversation closes, its call
+   is written to [memory](#memory), and it frees the port. Its band says "voice moved to
+   another session", and its voice window closes.
+2. The second session opens its own window and a fresh Prism call. Prism knows that session and
+   the project's memory, nothing else of the first session.
+3. Claude Code's work in the first session goes on. Its results wait, and Prism says them when
+   that session has the voice again.
+
+`/prism` in the first session takes the voice back the same way. A port held by another
+program still fails with a message that says so.
 
 ## Where it runs
 
@@ -164,6 +181,21 @@ CONNECTING, LIVE ──key refused, or 5 failed connects──► CLOSED
 
 The page answers only to `localhost`, `127.0.0.1` or `[::1]` and only from its own origin, under
 a random token; another website can't reach it, even by DNS rebinding.
+
+Bridges hand the voice over through a Unix socket in your runtime folder
+(`$XDG_RUNTIME_DIR/prism-voice`, mode 700), so only your own sessions can ask. A bridge answers
+only once its call has ended and its memory is written, and only then does the new one read
+memory and bind the port:
+
+```
+TAKING ──the holder handed over, or there was none; port bound──► HOLDING
+TAKING ──port held by another program──► PORT_TAKEN
+HOLDING ──another session asks──► HANDING_OVER ──call ended, memory written, port freed──► HANDED_OVER
+HANDED_OVER, PORT_TAKEN ──/prism in this session──► TAKING
+```
+
+The new session's page is a new page under its own token: the old window can't reach it, so
+nothing of the old call shows there.
 
 ## Develop
 

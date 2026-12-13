@@ -545,6 +545,32 @@ test('/prism again while it runs asks the bridge to show its window', async ($, 
   expect(bridge.of('open')).toEqual([{ type: 'open' }])
 })
 
+test('when another session took the voice, the band says so without Mute, and /prism here takes it back', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+  bridge.say(view({ voice: 'moved', work: 'working', task: 'add a test for the parser' }))
+  await clock.settle()
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect((await ui.find({ type: 'Text', text: /^Prism: / }))?.text).toBe(
+      'Prism: voice moved to another session. /prism here takes it back.',
+    )
+    expect(await ui.find({ type: 'Button', key: 'mute' })).toBeUndefined()
+    // The work goes on in this session, and Stop still stops it.
+    expect(await ui.find({ type: 'Button', key: 'stop' })).toBeDefined()
+    await ui.unmount()
+  }
+
+  const reply = await prism($)
+  await clock.settle()
+  expect(reply.text).toBe('Taking the voice back from the other session. Its controls are above the prompt.')
+  expect(bridge.opened.length).toBe(1)
+  expect(bridge.of('open')).toEqual([{ type: 'open' }])
+})
+
 test('each main-loop step reaches the bridge with the tools it called and what they touched', async ($, on) => {
   engine(on)
   const clock = mock.clock(on)
