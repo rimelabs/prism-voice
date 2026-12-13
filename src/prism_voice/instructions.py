@@ -11,6 +11,10 @@ QUIET = r.PrismFiller(type="none")
 
 # Said when a reply hands a request to Claude Code before saying anything.
 HANDOFF_LINE = "Claude Code is on it."
+# How a Partial answer tells Prism where Claude Code is; Prism says it as given.
+WAITING_FOR_OK = "Claude Code is waiting for your OK in the terminal to"
+STILL_WORKING = "Claude Code is still working on it."
+LATER = "I'll tell you the result when it's done."
 
 # What Claude Code can do, in the words Prism is told. Prism is trained as a voice assistant
 # that can't browse or run anything, so without this it declines "can you search the web…".

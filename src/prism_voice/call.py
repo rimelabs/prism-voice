@@ -2,7 +2,7 @@
 
     plugin ──events──► Desk ──Submit / Abort / View──► plugin   (Claude Code, through the plugin)
                         │  TaskBoard: what Claude Code does
-                        │  UserLines: the user's words a voice request is cut from
+                        │  Conversation: what was said, both sides; a voice request's words
                         │  VoiceRequests: how each voice request's result reaches the user
                         │  Announcer: notes and announcements into Prism's conversation
                         │  Panel: what Claude Code's band shows, mute included
@@ -11,7 +11,7 @@
 
 The Desk outlives calls: a task can run while the page is closed, and its result is announced
 on the next call. A VoiceCall carries the page's audio, routes Prism's events to the
-UserLines, the Announcer, the Recap and the tool rounds, and owns the call's link to Prism
+Conversation, the Announcer and the tool rounds, and owns the call's link to Prism
 (Link): it keeps the conversation open while work runs, pauses it when nothing runs, and
 resumes it on speech, a typed prompt or a notice to say. It answers the call's own tools,
 end_call and set_voice; the Desk answers those about Claude Code. An ended call ends voice for
@@ -35,17 +35,21 @@ from rimelabs_sdk import realtime as r
 
 from . import wire
 from .announcer import Announcer
+from .conversation import Conversation, Said
 from .instructions import (
     GREETING_AFTER_HISTORY_INSTRUCTION,
     GREETING_INSTRUCTION,
+    LATER,
     SPEEDS,
+    STILL_WORKING,
+    WAITING_FOR_OK,
     DelegationMode,
     delegation_settings,
     prism_instructions,
     prism_tools,
 )
 from .page_audio import BrowserPlayback, MicSource, SpeechGate
-from .prism_socket import DelegatingSocket, UserLines, connect_with_delegation
+from .prism_socket import DelegatingSocket, connect_with_delegation
 from .progress import ProgressReports
 from .recap import Recap
 from .spoken import spoken
@@ -55,7 +59,6 @@ from .view import Panel
 PRODUCTION_URL = "wss://prism.api.rime.ai/v1/realtime"
 MAX_CONNECT_FAILURES = 5
 STOPPED_ANSWER = "Stopped before it finished, as the user asked."
-LATER = "I'll tell you the result when it's done."
 RESULT_INSTRUCTION = ("Tell the user in one or two short sentences what Claude Code's result "
                       "says. Don't read code, file paths or symbols aloud.")
 OFFER_INSTRUCTION = ("Offer it to the user in one short question, such as \"Want me to …?\" "
@@ -165,10 +168,10 @@ class Desk:
         self.log = log
         self._clock = clock
         self.board = TaskBoard(clock)
-        self.user_lines = UserLines()
+        self.conversation = Conversation()
         self.announcer = Announcer(settings.quiet_s, log, clock,
                                    on_queued=lambda: self._call_wanted("a notice to say"))
-        self.recap = Recap()
+        self.recap = Recap(self.conversation)
         self.progress = ProgressReports(
             self.board, self.announcer, keepalive_s=settings.keepalive_s,
             progress_line_every_s=settings.progress_line_every_s,
@@ -225,7 +228,7 @@ class Desk:
         if isinstance(event, wire.Typed):
             self._offered = None  # The user went to the terminal.
             self.board.typed(event.text)
-            self.recap.user_typed(event.text)
+            self.conversation.typed(event.text)
             self.announcer.note(f'The user typed to Claude Code in the terminal: "{event.text}"')
             self._call_wanted("a typed prompt")
         elif isinstance(event, wire.TurnStarted):
@@ -256,11 +259,11 @@ class Desk:
 
     def _finished(self, task: Task) -> None:
         if task.origin is Origin.TYPED:
-            self.recap.result(_typed_result(task))
+            self.conversation.result(_typed_result(task))
             self.announcer.note(_typed_result(task))
             return
         if task.origin is Origin.VOICE:
-            self.recap.result(_voice_result(task))
+            self.conversation.result(_voice_result(task))
         request = self._requests.get(task.id)
         if request is None:
             return
@@ -279,7 +282,7 @@ class Desk:
         if last is None or last.origin is not Origin.VOICE or last.state is not TaskState.DONE:
             return
         result_at = last.ended_at or 0.0
-        heard = self.user_lines.heard
+        heard = self.conversation.heard
 
         def fresh() -> bool:
             return self._clock() - result_at <= SUGGESTION_FRESH_S
@@ -288,7 +291,7 @@ class Desk:
             return
 
         def still_due() -> bool:
-            if self.board.latest() is not last or self.user_lines.heard != heard or not fresh():
+            if self.board.latest() is not last or self.conversation.heard != heard or not fresh():
                 return False
             if self._prism_asked_since(result_at):
                 # Prism read the result out with a question; offering this too asks twice.
@@ -305,11 +308,11 @@ class Desk:
             still_due=still_due, ready=lambda: self._prism_spoke_since(result_at),
             on_noted=offered)
 
-    def prism_said(self, text: str) -> None:
+    def prism_said(self, response_id: str, item_id: str, text: str) -> None:
         """A line Prism said, as its text; empty when its reply only called a tool."""
+        self.conversation.prism_said(response_id, item_id, text)
         if not text.strip():
             return
-        self.recap.prism_said(text)
         self._prism_spoke_at = self._clock()
         if "?" in text:
             self._prism_asked_at = self._prism_spoke_at
@@ -323,8 +326,7 @@ class Desk:
     def _permission_waiting(self, change: PermissionWaiting) -> None:
         request = self._requests.get(change.task.id) if change.task else None
         if request is not None and request.delivery is Delivery.ANSWER:
-            self._answer_early(request, f"Partial: Claude Code is waiting for your OK in the "
-                                        f"terminal to {change.words}. {LATER}")
+            self._answer_early(request, f"Partial: {WAITING_FOR_OK} {change.words}. {LATER}")
             return
         self.announcer.announce(
             f"Claude Code is waiting for the user's OK in the terminal to {change.words}.",
@@ -335,35 +337,33 @@ class Desk:
     # --- Requests in -----------------------------------------------------------------------
     def on_delegation_created(self, delegation_id: str, socket: DelegatingSocket) -> None:
         # Here, not in the task: words said after this event are never an earlier request's.
-        request_number = self.user_lines.cut()
+        request_number = self.conversation.cut()
         self._spawn(self._take_delegation(delegation_id, socket, request_number))
 
     async def _take_delegation(self, delegation_id: str, socket: DelegatingSocket,
                                request_number: int) -> None:
-        text = await self.user_lines.take(self.settings.transcript_wait_s)
+        said = await self.conversation.take(self.settings.transcript_wait_s)
         offered, self._offered = self._offered, None
-        if offered is not None and text:
-            text = (f'The user was offered your suggested next prompt, "{offered}", and '
-                    f'said:\n{text}')
-        if not text:
+        if not said.user_words:
             await self._send(socket, delegation_id, json.dumps({"answer": (
                 "Partial: Nothing went to Claude Code: no request was heard. Ask the user what "
                 "they want done.")}))
             return
         # Queued, not yet sent: a stop meanwhile drops it like any queued request.
-        request = self._queue(text, Delivery.ANSWER)
+        request = self._queue(said.user_words, Delivery.ANSWER, prompt=said.prompt(offered))
         request.delegation_id = delegation_id
         request.socket = socket
         request.deadline = asyncio.get_running_loop().call_later(
             self.settings.answer_by_s, self._deadline_passed, request)
-        rest = await self.user_lines.follow_on(request_number, self.settings.follow_on_s,
-                                               self.announcer.is_quiet)
+        more = await self.conversation.follow_on(request_number, self.settings.follow_on_s,
+                                                 self.announcer.is_quiet)
         if request.task.state is TaskState.DROPPED:
             return  # Stopped while it waited; the stop settled its delegation.
-        if rest:
-            self.board.add_to_request(request.task, rest)
-            self.log("desk", "follow_on", task=request.task.id, text=rest)
-        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.request))
+        if more.user_words:
+            said = Said(said.lines + more.lines)
+            self.board.add_to_request(request.task, more.user_words, said.prompt(offered))
+            self.log("desk", "follow_on", task=request.task.id, text=more.user_words)
+        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text()))
 
     def on_delegation_done(self, delegation_id: str, status: str) -> None:
         if status != "failed":
@@ -375,15 +375,15 @@ class Desk:
             self._cancel_deadline(request)
             request.delivery = Delivery.ANNOUNCE
 
-    def _queue(self, text: str, delivery: Delivery) -> VoiceRequest:
-        task = self.board.add_voice(text)
+    def _queue(self, text: str, delivery: Delivery, prompt: str | None = None) -> VoiceRequest:
+        task = self.board.add_voice(text, prompt)
         request = VoiceRequest(task, delivery)
         self._requests[task.id] = request
         return request
 
     def _submit(self, text: str, delivery: Delivery) -> VoiceRequest:
         request = self._queue(text, delivery)
-        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.request))
+        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text()))
         return request
 
     def _deadline_passed(self, request: VoiceRequest) -> None:
@@ -391,7 +391,7 @@ class Desk:
             return
         so_far = (f" So far it has {'; '.join(request.task.steps)}."
                   if request.task.steps else "")
-        self._answer_early(request, f"Partial: Claude Code is still working on it.{so_far} {LATER}")
+        self._answer_early(request, f"Partial: {STILL_WORKING}{so_far} {LATER}")
 
     # --- Answers out -----------------------------------------------------------------------
     def _answer(self, request: VoiceRequest, output: str) -> None:
@@ -470,7 +470,7 @@ class Desk:
         """Stop the running turn (voice or typed) and drop the voice requests queued behind it."""
         running = self.board.running()
         dropped = self.board.queued_voice()
-        self.user_lines.cut()  # The stop's words go with the next request, not a dropped one.
+        self.conversation.cut()  # The stop's words go with the next request, not a dropped one.
         for task in dropped:
             self.board.drop(task.id)
             self._settle_stopped(task, by)
@@ -909,23 +909,26 @@ class VoiceCall:
     def _on_event(self, event: r.SessionEvent) -> None:
         p = event.payload
         announcer = self.desk.announcer
-        user_lines = self.desk.user_lines
+        conversation = self.desk.conversation
         if isinstance(p, r.SpeechStarted):
             announcer.user_started(p.item_id)
-            user_lines.user_started(p.item_id)
+            conversation.user_started(p.item_id)
         elif isinstance(p, r.TranscriptFinal):
             announcer.user_finished(p.item_id)
-            user_lines.user_transcribed(p.item_id, p.text)
-            self.desk.recap.user_said(p.text)
+            conversation.user_transcribed(p.item_id, p.text)
             self.log("prism", "user.transcript", item=p.item_id, text=p.text)
         elif isinstance(p, r.TranscriptFailed):
             announcer.user_finished(p.item_id)
-            user_lines.user_transcribed(p.item_id, None)
+            conversation.user_transcribed(p.item_id, None)
         elif isinstance(p, r.TextDone):
-            self.desk.prism_said(p.text)
+            self.desk.prism_said(p.output.response.response_id, p.output.item_id, p.text)
             self.log("prism", "assistant.text", text=p.text)
+        elif isinstance(p, r.ItemTruncated):
+            conversation.prism_cut(p.item_id, p.kept_text)
+            self.log("prism", "assistant.cut", item=p.item_id, kept=p.kept_text)
         elif isinstance(p, r.ResponseStarted):
             announcer.reply_started(p.response.response_id)
+            conversation.prism_started(p.response.response_id)
             if self._goodbye is not None:
                 self._goodbye.reply_started(p.response.response_id)
             self.log("prism", "response.started", response=p.response.response_id, cause=p.cause)

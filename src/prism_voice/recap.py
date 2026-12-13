@@ -7,8 +7,8 @@ that". Nor does Prism know what the user did in the terminal before /prism. So t
 
 - the session's history from before the call (the plugin sends it once, at the start): the last
   prompts and Claude Code's replies, prose only, capped at HISTORY_CHARS;
-- the call's last RECAP_ENTRIES lines: what the user said or typed, what Prism said, Claude
-  Code's results.
+- the call's last RECAP_ENTRIES lines, read from the call's Conversation: what the user said
+  or typed, what Prism said, Claude Code's results.
 
 Every new conversation starts with them as one system note, before the greeting. One note, not
 the items one by one: it is one acknowledgment before the mic audio goes out, it says these
@@ -19,9 +19,9 @@ replayed line for something it has just said.
 from __future__ import annotations
 
 import re
-from collections import deque
 from collections.abc import Iterable
 
+from .conversation import Conversation, Line, Speaker
 from .spoken import spoken
 from .wire import PastMessage
 
@@ -36,8 +36,8 @@ _CODE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
 
 
 class Recap:
-    def __init__(self, size: int = RECAP_ENTRIES) -> None:
-        self._entries: deque[str] = deque(maxlen=size)
+    def __init__(self, conversation: Conversation) -> None:
+        self._conversation = conversation
         self._before_call: list[str] = []
 
     # --- The session before the call ------------------------------------------------------
@@ -63,36 +63,32 @@ class Recap:
     def has_history(self) -> bool:
         return bool(self._before_call)
 
-    # --- The call --------------------------------------------------------------------------
-    def user_said(self, text: str) -> None:
-        self._add(f'The user said: "{_short(text)}"')
-
-    def user_typed(self, text: str) -> None:
-        self._add(f'The user typed to Claude Code: "{_short(text)}"')
-
-    def prism_said(self, text: str) -> None:
-        self._add(f'You said: "{_short(text)}"')
-
-    def result(self, text: str) -> None:
-        self._add(_short(text))
-
     def note(self) -> str:
         """The system note that opens a new conversation; "" when there is nothing to recall."""
         parts = []
         if self._before_call:
             parts.append("Before this call, the user worked with Claude Code in the terminal. "
                          "The latest of it, oldest first:\n" + _bullets(self._before_call))
-        if self._entries:
+        call = [_entry(line) for line in self._conversation.recent(RECAP_ENTRIES)]
+        if call:
             parts.append("The connection was renewed. Earlier in this call, oldest first:\n"
-                         + _bullets(self._entries))
+                         + _bullets(call))
         if not parts:
             return ""
         parts.append("Use this to answer questions about it. Don't repeat it unless asked.")
         return "\n".join(parts)
 
-    def _add(self, entry: str) -> None:
-        if entry.strip():
-            self._entries.append(entry)
+
+
+def _entry(line: Line) -> str:
+    text = _short(line.text or "")
+    if line.speaker is Speaker.USER:
+        return f'The user said: "{text}"'
+    if line.speaker is Speaker.ASSISTANT:
+        return f'You said: "{text}"'
+    if line.speaker is Speaker.TYPED:
+        return f'The user typed to Claude Code: "{text}"'
+    return text
 
 
 def _bullets(lines: Iterable[str]) -> str:
