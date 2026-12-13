@@ -4,7 +4,7 @@ from fakes import FakePlugin
 
 from prism_voice import wire
 from prism_voice.tasks import TaskBoard
-from prism_voice.view import Panel
+from prism_voice.view import TIP_EVERY_S, TIP_FIRST_S, TIP_SHOWN_S, Panel, Tip
 
 URL = "http://localhost:8790/t0ken/"
 
@@ -18,7 +18,7 @@ def test_the_first_view_says_where_the_page_is():
     Panel(plugin).page_served(URL, wire.Reach.REMOTE)
     assert views(plugin) == [{"type": "view", "voice": "waiting for page", "muted": False,
                               "work": "idle", "task": "", "page": URL, "reach": "remote",
-                              "notice": ""}]
+                              "notice": "", "tip": ""}]
 
 
 def test_an_unchanged_view_is_not_sent_again():
@@ -90,3 +90,59 @@ def test_a_closed_call_keeps_saying_why_after_its_page_leaves():
     assert [(view["voice"], view["notice"]) for view in views(plugin)] == [
         ("listening", ""), ("waiting for page", ""),
         ("closed", "Prism refused the Rime API key.")]
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def tips_shown(plugin: FakePlugin) -> list[str]:
+    """Each tip as the band got it, in order; "" where a view had none."""
+    shown = [view["tip"] for view in views(plugin)]
+    return [tip for index, tip in enumerate(shown) if index == 0 or tip != shown[index - 1]]
+
+
+def live_panel() -> tuple[FakePlugin, Panel, Clock]:
+    plugin, clock = FakePlugin(), Clock()
+    panel = Panel(plugin, clock)
+    panel.call(wire.Voice.LISTENING)
+    return plugin, panel, clock
+
+
+def run_for(panel: Panel, clock: Clock, seconds: float) -> None:
+    for _ in range(int(seconds)):
+        clock.now += 1
+        panel.tick()
+
+
+def test_a_live_call_shows_one_tip_at_a_time_in_turn():
+    plugin, panel, clock = live_panel()
+    run_for(panel, clock, TIP_FIRST_S - 1)
+    assert tips_shown(plugin) == [""]  # Not at the start of the call.
+    run_for(panel, clock, 1 + TIP_SHOWN_S + TIP_EVERY_S + TIP_SHOWN_S + TIP_EVERY_S)
+    assert tips_shown(plugin) == ["", Tip.VOICE.value, "", Tip.SPEED.value, "", Tip.VOICE.value]
+
+
+def test_no_tip_while_claude_code_works():
+    plugin, panel, clock = live_panel()
+    board = TaskBoard()
+    board.typed("run the tests")
+    board.turn_started(wire.TurnStarted(turn="u1", task=None, text="run the tests"))
+    panel.work_from(board)
+    run_for(panel, clock, TIP_FIRST_S + TIP_EVERY_S)
+    assert tips_shown(plugin) == [""]
+
+
+def test_a_tip_the_user_acted_on_shows_no_more():
+    plugin, panel, clock = live_panel()
+    run_for(panel, clock, TIP_FIRST_S)
+    assert views(plugin)[-1]["tip"] == Tip.VOICE.value
+    panel.tip_acted_on(Tip.VOICE)  # Gone at once.
+    assert views(plugin)[-1]["tip"] == ""
+    run_for(panel, clock, 3 * (TIP_EVERY_S + TIP_SHOWN_S))
+    assert set(tips_shown(plugin)) == {"", Tip.VOICE.value, Tip.SPEED.value}
+    assert tips_shown(plugin).count(Tip.VOICE.value) == 1

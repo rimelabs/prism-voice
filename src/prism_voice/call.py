@@ -55,7 +55,7 @@ from .progress import ProgressReports
 from .recap import Recap
 from .spoken import spoken
 from .tasks import Origin, PermissionWaiting, Task, TaskBoard, TaskState
-from .view import Panel
+from .view import Panel, Tip
 
 PRODUCTION_URL = "wss://prism.api.rime.ai/v1/realtime"
 MAX_CONNECT_FAILURES = 5
@@ -176,7 +176,7 @@ class Desk:
             progress_line_every_s=settings.progress_line_every_s,
             work_needs_call=self.work_needs_call,
             result_announced_later=self._result_announced_later)
-        self.panel = Panel(plugin)
+        self.panel = Panel(plugin, clock)
         self._requests: dict[str, VoiceRequest] = {}  # By task id.
         self._work: set[asyncio.Task[Any]] = set()
         # Claude Code's suggested next prompt, once Prism offered it; the next voice request
@@ -846,6 +846,10 @@ class VoiceCall:
                         "few from set_voice's list.")
             return f"Nothing changed: Prism refused it ({error.fault.code})."
         self.desk.speech = Speech(voice=info.voice, speed=info.speed)
+        if voice is not None:
+            self.desk.panel.tip_acted_on(Tip.VOICE)
+        if speed is not None:
+            self.desk.panel.tip_acted_on(Tip.SPEED)
         self.log("prism", "voice.changed", voice=info.voice, speed=info.speed)
         return (f"Done: from now on you speak as {info.voice} at speed {info.speed}. Say one "
                 "short line in the new voice.")
@@ -894,6 +898,7 @@ class VoiceCall:
         """Keepalive notes and progress lines, for as long as this conversation is open."""
         while self._session is session:
             self.desk.progress.check()
+            self.desk.panel.tick()
             await asyncio.sleep(self.settings.progress_check_s)
 
     def _on_delegation(self, socket: DelegatingSocket, event: dict[str, Any]) -> None:

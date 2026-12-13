@@ -11,9 +11,12 @@ from fakes import FakePage, FakePrism
 from rimelabs_sdk import Rime
 from rimelabs_sdk.realtime import _client as realtime_client
 from test_call import say, voice_task
+from test_view import Clock
 
+from prism_voice import wire
 from prism_voice.call import VoiceCall
 from prism_voice.eventlog import EventLog
+from prism_voice.view import TIP_EVERY_S, TIP_FIRST_S, Tip
 
 ENDED = {"type": "status", "state": "ended",
          "detail": "You ended the call. Run /prism in Claude Code to talk again."}
@@ -90,6 +93,19 @@ async def test_set_voice_changes_the_voice_and_speed_from_the_next_reply(monkeyp
         assert update == {"voice": "lyra", "speed": 1.3}
         assert output == ("Done: from now on you speak as lyra at speed 1.3. Say one short line "
                           "in the new voice.")
+
+
+async def test_the_band_stops_tipping_what_the_user_has_done(monkeypatch, tmp_path):
+    clock = Clock()
+    async with running_call(monkeypatch, tmp_path, clock=clock) as call:
+        call.desk.panel.call(wire.Voice.LISTENING)
+        call.prism.tool_call("resp_1", "tool_1", "set_voice", {"speed": 1.2})
+        await call.prism.tool_output_for("tool_1")
+        for _ in range(int(3 * (TIP_FIRST_S + TIP_EVERY_S))):
+            clock.now += 1
+            call.desk.panel.tick()
+        tips = {view["tip"] for view in call.plugin.of("view")}
+        assert tips == {"", Tip.VOICE.value}  # Speed was changed: its tip never shows.
 
 
 async def test_an_unknown_voice_changes_nothing_and_prism_is_told_to_offer_others(

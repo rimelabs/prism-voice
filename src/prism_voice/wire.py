@@ -250,6 +250,7 @@ class View:
     page: str  # The voice page's URL; "" before it is served.
     reach: Reach
     notice: str  # A problem to show; "" when none.
+    tip: str  # Something the user can say, shown after "Tip: "; "" when none.
 
 
 @dataclass(frozen=True)

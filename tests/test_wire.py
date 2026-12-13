@@ -79,7 +79,7 @@ def test_anything_unreadable_is_refused(line):
 def test_commands_are_one_line_each():
     view = wire.View(voice=wire.Voice.LISTENING, muted=False, work=wire.Work.WORKING,
                      task="fix the test", page="http://localhost:8790/abc/",
-                     reach=wire.Reach.REMOTE, notice="")
+                     reach=wire.Reach.REMOTE, notice="", tip='say "another voice"')
     lines = [
         wire.encode(view),
         wire.encode(wire.Submit(task="t1", text="fix it\nand test it")),
@@ -89,7 +89,7 @@ def test_commands_are_one_line_each():
     assert [json.loads(line) for line in lines] == [
         {"type": "view", "voice": "listening", "muted": False, "work": "working",
          "task": "fix the test", "page": "http://localhost:8790/abc/", "reach": "remote",
-         "notice": ""},
+         "notice": "", "tip": 'say "another voice"'},
         {"type": "submit", "task": "t1", "text": "fix it\nand test it"},
         {"type": "abort", "turn": "u1", "note_for_next_prompt": "The user stopped it."},
     ]

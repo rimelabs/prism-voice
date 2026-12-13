@@ -153,6 +153,7 @@ export const register: Register = (on, options) => {
     const showsMute = shown.voice === 'listening' || shown.voice === 'speaking' || shown.voice === 'paused'
     const isWaitingForPage = shown.voice === 'waiting for page'
     const work = workLine(shown)
+    const showsTip = shown.tip !== '' && (shown.voice === 'listening' || shown.voice === 'speaking')
 
     // VS Code's terminal opens the URL it reads on screen, not the hyperlink under it, so a URL
     // wrapped across two rows opens its first half: a 404. The link's Box never shrinks, and
@@ -180,6 +181,7 @@ export const register: Register = (on, options) => {
         </Box>
         {isWaitingForPage && <Text>{pageHint(shown)}</Text>}
         {work !== undefined && <Text>{work}</Text>}
+        {showsTip && <Text>Tip: {shown.tip}</Text>}
       </Box>
     )
   })
@@ -293,7 +295,7 @@ async function relay($: Engine, running: Bridge): Promise<void> {
     const notice = last?.notice || BRIDGE_EXITED
     $.ui.log(`prism-voice: ${notice}`)
     await update($, band, () => ({
-      voice: 'stopped', muted: false, work: 'idle', task: '', page: '', reach: 'link', notice,
+      voice: 'stopped', muted: false, work: 'idle', task: '', page: '', reach: 'link', notice, tip: '',
     }))
   }
 }
