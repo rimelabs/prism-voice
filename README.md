@@ -11,8 +11,12 @@ session, and Prism knows what you typed.
 In a terminal:
 
 ```
-claude plugin install prism-voice --marketplace <this repo's git URL>
+claude plugin install prism-voice --marketplace rimelabs/prism-voice
 ```
+
+Or, in Claude Code, `/plugin install prism-voice --marketplace rimelabs/prism-voice`, and
+answer `y` to add the marketplace. The repo is private to Rime's GitHub organization, so git
+on your machine must be able to clone it.
 
 Then, in Claude Code, run `/plugin configure prism-voice@prism-voice`. For Rime's hosted
 Prism, set:
