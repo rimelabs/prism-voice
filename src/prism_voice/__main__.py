@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -39,11 +38,11 @@ from aiohttp import web
 from . import wire
 from .call import PRODUCTION_URL, CallSettings, Desk
 from .eventlog import EventLog
-from .handover import Holding, PortTaken, VoiceHandover, handover_folder
+from .handover import Holding, PortTaken, VoiceHandover, WindowKey, handover_folder
 from .memory import MemoryPlaces
 from .server import Bridge
 from .view import Panel
-from .window import open_window
+from .window import is_remote, open_window
 
 DEFAULT_PORT = 8790
 RIME_DOMAIN = "rime.ai"
@@ -51,6 +50,11 @@ NO_KEY = ("No Rime API key. Set it with /plugin configure prism-voice@prism-voic
           "/prism again.")
 REACH_BY_WINDOW = {"app window": wire.Reach.WINDOW, "browser tab": wire.Reach.WINDOW,
                    "remote": wire.Reach.REMOTE}
+# How long a bridge that took the voice waits for the page the last one left open, before it
+# opens a window. A waiting page asks every half second; in Chrome it joined within 0.5 s, 52
+# times of 52. A hidden tab's timers run once a second, and this covers that twice. A link, where
+# no window opens, is in the band at once.
+PAGE_WAIT_S = 2.0
 
 
 class StdoutPlugin:
@@ -122,14 +126,15 @@ def rime_key_for(settings: CallSettings) -> str | None:
     return None if is_rime_hosted else "local"
 
 
-MOVED_PAGE_NOTICE = ("Voice moved to another Claude Code session. Run /prism here to take it "
-                     "back.")
+# The page shows it until the next bridge takes it: the window follows the voice.
+MOVED_PAGE_NOTICE = "The voice is moving to another Claude Code session."
 
 
 class PageService:
     """The voice page this bridge serves while it has the machine's one voice: taking the
-    voice, showing the page, giving the voice up when another session asks, and taking it
-    back on /prism. VoiceHandover says where the bridge stands."""
+    voice, finding the window the last bridge left open or opening one, giving the voice up when
+    another session asks, and taking it back on /prism. VoiceHandover says where the bridge
+    stands; the Bridge, whether a page is attached."""
 
     def __init__(self, handover: VoiceHandover, runner: web.AppRunner, bridge: Bridge,
                  desk: Desk, settings: CallSettings, log: EventLog):
@@ -140,41 +145,70 @@ class PageService:
         self.settings = settings
         self.log = log
         self.url = ""
+        self.key: WindowKey | None = None
 
     async def take(self, after_handover: bool) -> bool:
-        """Binds the port and shows the page; False, with the band saying why, if the port is
+        """Binds the port and serves the page; False, with the band saying why, if the port is
         held by something that won't hand it over."""
+        self.key = key = self.handover.window_key()
+        self.bridge.window_key = key.value
         try:
             port = await self.handover.hold(self.runner, self.give_up, after_handover)
         except PortTaken as taken:
             self.log("bridge", "port.busy", port=taken.port, error=str(taken))
+            if not key.page_may_wait:
+                self.handover.let_go_of_window_key(page_attached=False)  # The one just made.
             self.desk.panel.call(wire.Voice.CLOSED, taken.notice)
             return False
         # localhost, not 127.0.0.1: the name a forwarded port is opened under too.
-        self.url = f"http://localhost:{port}/{self.bridge.token}/"
+        self.url = f"http://localhost:{port}/{key.value}/"
         self.log("bridge", "ready", port=port, prism=self.settings.prism_url,
                  delegation=self.settings.delegation.value, log=str(self.log.path))
-        show_page(self.url, self.desk.panel)
+        self.desk.panel.page_served(self.url, reach_without_window(os.environ))
         self.desk.panel.call(wire.Voice.WAITING_FOR_PAGE)  # Taken back: no longer moved.
         return True
 
+    async def show_window(self) -> None:
+        """The window the last bridge left open joins this one; only when none does is a window
+        opened."""
+        assert self.key is not None
+        if self.key.page_may_wait and await self.bridge.page_attached_within(PAGE_WAIT_S):
+            self.log("bridge", "window.reused")
+        elif not self.bridge.has_page:
+            show_page(self.url, self.desk.panel)
+
     async def give_up(self) -> None:
         """Another session asked for the voice: this call ends, as if its page had left, and
-        its memory record is written before the port goes. Work Claude Code is doing goes on,
-        and its results wait for this session to have the voice again."""
+        its memory record is written before the port goes. The page waits for the next bridge.
+        Work Claude Code is doing goes on, and its results wait for this session to have the
+        voice again."""
+        self.handover.let_go_of_window_key(page_attached=self.bridge.has_page)
         await self.bridge.end_call(MOVED_PAGE_NOTICE)
         self.desk.remember_call()  # Also when no call ran, or it was cut off: nothing else would.
         self.desk.panel.call(wire.Voice.MOVED)
 
     async def open(self) -> None:
-        """/prism again in this session: shows the page, or takes the voice back."""
+        """/prism again in this session: opens a window if none is attached, runs a new call on
+        the page if Prism refused or failed the last, or takes the voice back."""
         if self.handover.holding is Holding.HOLDING:
-            show_page(self.url, self.desk.panel)
+            if not self.bridge.has_page:
+                show_page(self.url, self.desk.panel)
+            else:
+                self.bridge.call_again()  # If Prism refused or failed it; a live call goes on.
         elif self.handover.holding in (Holding.HANDED_OVER, Holding.PORT_TAKEN):
             handed_over = await self.handover.ask_holder()
             # Read again: the call that had the voice meanwhile is an earlier call now.
             self.desk.memory.reload()
-            await self.take(handed_over)
+            if await self.take(handed_over):
+                await self.show_window()
+
+    async def stop(self) -> None:
+        """The bridge exits: an attached page waits for the next bridge."""
+        if self.handover.holding is Holding.HOLDING:
+            self.handover.let_go_of_window_key(page_attached=self.bridge.has_page)
+        self.handover.stop()
+        await self.bridge.close()
+        await self.handover.release()
 
 
 async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> int:
@@ -186,7 +220,8 @@ async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> 
     # so in the same project the Desk below reads that call as an earlier one.
     handed_over = await handover.ask_holder()
     desk = Desk(settings, plugin, log)
-    bridge = Bridge(settings, desk, rime_key=rime_key, log=log, token=secrets.token_urlsafe(16))
+    bridge = Bridge(settings, desk, rime_key=rime_key, log=log, window_key="",
+                    serves_pages=lambda: handover.serves_pages)
     runner = web.AppRunner(bridge.app(), access_log=None)
     await runner.setup()
     pages = PageService(handover, runner, bridge, desk, settings, log)
@@ -195,16 +230,18 @@ async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> 
         await desk.close()
         log.close()
         return 2
+    # Events before the window: a page left open joins within a second, and its call should know
+    # the session's history, which the plugin sends right after the bridge starts.
     events = asyncio.create_task(read_events(desk, pages, log))
     ended = asyncio.create_task(desk.ended.wait())
     try:
+        await pages.show_window()
         await asyncio.wait({events, ended}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         for task in (events, ended):
             task.cancel()
         await asyncio.gather(events, ended, return_exceptions=True)
-        await bridge.close()
-        await handover.release()
+        await pages.stop()
         await desk.close()
         await runner.cleanup()
         log("bridge", "exit")
@@ -215,6 +252,13 @@ async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> 
 def show_page(url: str, panel: Panel) -> None:
     how = open_window(url, data_dir() / "browser")
     panel.page_served(url, REACH_BY_WINDOW.get(how, wire.Reach.LINK))
+
+
+def reach_without_window(environ: Mapping[str, str]) -> wire.Reach:
+    """How the user gets to the page when no window is opened for it, as open_window decides."""
+    if is_remote(environ) and not environ.get("PRISM_VOICE_NO_WINDOW"):
+        return wire.Reach.REMOTE
+    return wire.Reach.LINK
 
 
 async def read_events(desk: Desk, pages: PageService, log) -> None:

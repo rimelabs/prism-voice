@@ -1,37 +1,107 @@
 // The voice page: the mic and the speaker of a Prism call. Nothing else: the call's state and
 // its controls (Mute, Stop) are in Claude Code's band, above the prompt.
+//
+// One window per machine. Every session's bridge serves this page under the same key, so the
+// page outlives them: when a bridge lets the voice go (/prism in another session, /prism off,
+// the session ended), the page drops that call, frees the mic, and waits for the next bridge on
+// the port. It never reloads: a reload would need another Start click in a plain browser tab,
+// while the audio contexts it keeps stay allowed to play after the first one.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
 
-let ws = null;
-let over = false; // The call is over; keep its last status on screen.
+// Hidden tabs run timers once a second at most; fetch, unlike a failed WebSocket, isn't slowed
+// down further when it keeps failing.
+const LOOK_EVERY_MS = 500;
+const WAITING_TEXT = "Voice is off. /prism in a Claude Code session talks through this window.";
+const OUT_OF_DATE_TEXT = "This window is out of date. Use the link above Claude Code's prompt.";
+
+// Where the page stands. enter() is the only thing that changes it.
+//
+//   WAITING ──a bridge with the voice serves this page──► JOINING ──its call starts──► IN_CALL
+//   WAITING ──nothing on the port, or the bridge there is letting go──► WAITING (look again)
+//   WAITING ──the bridge there serves another window──► OUT_OF_DATE
+//   JOINING ──another window has the call──► ANOTHER_WINDOW
+//   IN_CALL ──Prism failed, the call ended, or the voice is moving──► CALL_OVER
+//   CALL_OVER ──/prism in that session after Prism failed: a new call──► IN_CALL
+//   JOINING, IN_CALL, CALL_OVER ──the bridge closed the socket──► WAITING
+const State = Object.freeze({
+  WAITING: "no bridge has this page; it looks for one, mic off",
+  JOINING: "a socket is open; the bridge's first word says whether this window gets the call",
+  IN_CALL: "the mic and the speaker of a bridge's call",
+  CALL_OVER: "the bridge's call is over; the page says why, mic off, until it closes or runs another",
+  ANOTHER_WINDOW: "another window has the call; this one stays out, mic off",
+  OUT_OF_DATE: "the port serves another window's key; this one stays out, mic off",
+});
+
+let state = null;
+let ws = null; // The socket to the bridge: JOINING, IN_CALL and CALL_OVER only.
+let lookTimer = null; // The next look for a bridge: WAITING only.
+
+// Kept for the window's life, so one Start click is enough.
 let playCtx = null;
 let gain = null;
+let micGraph = null; // A promise of the mic's context and the worklet that makes its frames.
+
+// The call's own, dropped when it ends, so nothing of one call reaches the next.
+let mic = null; // { stream, source } once asked for, in IN_CALL only.
 let cursor = 0; // When the last scheduled reply audio ends, in playCtx time.
-let micCtx = null;
-let micStream = null;
 const outputs = new Map(); // Reply outputs being played, by output id.
 
-// --- Connection ---------------------------------------------------------------------------
+function enter(next, text, kind) {
+  const was = state;
+  state = next;
+  clearTimeout(lookTimer);
+  if (next !== State.IN_CALL) dropCall();
+  if (text !== undefined) setStatus(text, kind);
+  if ([State.WAITING, State.ANOTHER_WINDOW, State.OUT_OF_DATE].includes(next)) closeSocket();
+  if (next === State.WAITING) lookTimer = setTimeout(look, was === null ? 0 : LOOK_EVERY_MS);
+}
 
-function connect() {
-  ws = new WebSocket(`ws://${location.host}${location.pathname.replace(/\/$/, "")}/ws`);
-  ws.binaryType = "arraybuffer";
-  ws.onmessage = (event) => handle(JSON.parse(event.data));
-  ws.onclose = () => {
-    if (!over) setStatus("Disconnected. Run /prism in Claude Code to talk again.", "bad");
-    callOver();
+// --- Finding the bridge that has the voice --------------------------------------------------
+
+async function look() {
+  let answer;
+  try {
+    answer = await fetch(location.href, { method: "HEAD", cache: "no-store" });
+  } catch (error) {
+    if (state === State.WAITING) enter(State.WAITING, WAITING_TEXT); // Nothing on the port.
+    return;
+  }
+  if (state !== State.WAITING) return;
+  if (answer.status === 404) return enter(State.OUT_OF_DATE, OUT_OF_DATE_TEXT, "bad");
+  if (!answer.ok) return enter(State.WAITING); // A bridge letting go of the voice: 503.
+  join();
+}
+
+function join() {
+  enter(State.JOINING);
+  const socket = new WebSocket(`ws://${location.host}${location.pathname.replace(/\/$/, "")}/ws`);
+  socket.binaryType = "arraybuffer";
+  socket.onmessage = (event) => { if (socket === ws) handle(JSON.parse(event.data)); };
+  socket.onclose = () => {
+    if (socket !== ws) return;
+    ws = null;
+    enter(State.WAITING, WAITING_TEXT);
   };
+  ws = socket;
+}
+
+function closeSocket() {
+  if (!ws) return;
+  const socket = ws;
+  ws = null; // Its handlers check for this: what it says now belongs to no state.
+  socket.close();
 }
 
 function send(message) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  if (state === State.IN_CALL && ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
 }
 
 function handle(m) {
+  if (m.type === "status") return onStatus(m);
+  if (state !== State.IN_CALL) return;
   switch (m.type) {
-    case "status": return onStatus(m);
     case "audio.open": return outputs.set(m.output, { id: m.output, sources: [], chunks: [], done: false });
     case "audio": return playChunk(m);
     case "audio.end": return endOutput(m.output);
@@ -46,81 +116,98 @@ function setStatus(text, kind) {
 }
 
 function onStatus(m) {
-  if (over) return;
+  if (m.state === "busy") return enter(State.ANOTHER_WINDOW, m.detail, "bad");
   if (m.state === "connecting") {
+    if (state !== State.IN_CALL) enter(State.IN_CALL);
     setStatus("Connecting to Prism…");
   } else if (m.state === "listening") {
+    if (state !== State.IN_CALL) enter(State.IN_CALL);
     setStatus("Connected. Talk to Claude Code.", "live");
-    start();
-  } else if (m.state === "ended") {
-    over = true;
-    setStatus(m.detail);
-    callOver();
-  } else if (m.state === "moved") {
-    // /prism in another session has the voice. Its page is a new one under its own token, so
-    // nothing of this call carries over; this window closes if the browser lets it.
-    over = true;
-    setStatus(m.detail);
-    callOver();
-    window.close();
+    startAudio();
   } else if (m.state === "paused") {
     // The mic keeps sending: the bridge resumes the call when it hears speech.
     setStatus(m.detail || "Paused. Speak to resume.");
   } else {
-    over = true;
-    setStatus(m.detail || "A call is already open for this session.", "bad");
-    callOver();
+    // "closed" (Prism refused or failed), "ended" (by voice) or "moved" (another session).
+    enter(State.CALL_OVER, m.detail, m.state === "closed" ? "bad" : "");
   }
 }
 
-function callOver() {
-  $("start").hidden = true;
-  stopAll();
-  if (micStream) for (const track of micStream.getTracks()) track.stop();
-  if (micCtx) micCtx.close();
-  micStream = micCtx = null;
-}
+// --- The mic and the speaker ----------------------------------------------------------------
 
-// --- Starting the mic and the speaker -----------------------------------------------------
-
-// Starts both at once when the browser lets audio play without a click (the app window the
-// bridge opens does); otherwise the Start button resumes them.
-async function start() {
-  if (micCtx || over) return;
-  playCtx = new AudioContext();
-  gain = playCtx.createGain();
-  gain.connect(playCtx.destination);
+// Starts both at once when the browser lets audio play without a click: the app window the
+// bridge opens does, and so does a tab after its first Start click. Otherwise Start resumes them.
+async function startAudio() {
+  if (mic) return; // Asked for already: "listening" comes again after Prism reconnects.
+  const mine = (mic = { stream: null, source: null });
+  if (!playCtx) {
+    playCtx = new AudioContext();
+    gain = playCtx.createGain();
+    gain.connect(playCtx.destination);
+  }
+  let stream;
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
   } catch (error) {
-    setStatus(`No microphone: ${error.message}`, "bad");
+    if (mic === mine) setStatus(`No microphone: ${error.message}`, "bad");
     return;
   }
-  micCtx = new AudioContext();
-  await micCtx.audioWorklet.addModule("mic-worklet.js");
-  const node = new AudioWorkletNode(micCtx, "mic-capture");
-  node.port.onmessage = (event) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(event.data); };
-  const sink = micCtx.createGain();
-  sink.gain.value = 0;
-  micCtx.createMediaStreamSource(micStream).connect(node);
-  node.connect(sink).connect(micCtx.destination);
-  if (playCtx.state === "running" && micCtx.state === "running") return audioReady();
+  if (mic !== mine) return stopTracks(stream); // The call ended while the browser asked.
+  mine.stream = stream;
+  const { ctx, node } = await micContext();
+  if (mic !== mine) return; // dropCall stopped the stream meanwhile.
+  mine.source = ctx.createMediaStreamSource(stream);
+  mine.source.connect(node);
+  if (playCtx.state === "running" && ctx.state === "running") return audioReady();
   $("start").hidden = false;
   setStatus("Click Start to turn on the mic and the speaker.");
 }
 
-async function audioReady() {
+function micContext() {
+  micGraph ??= (async () => {
+    const ctx = new AudioContext();
+    await ctx.audioWorklet.addModule("mic-worklet.js");
+    const node = new AudioWorkletNode(ctx, "mic-capture");
+    node.port.onmessage = (event) => {
+      if (state === State.IN_CALL && ws && ws.readyState === WebSocket.OPEN) ws.send(event.data);
+    };
+    const sink = ctx.createGain();
+    sink.gain.value = 0;
+    node.connect(sink).connect(ctx.destination);
+    return { ctx, node };
+  })();
+  return micGraph;
+}
+
+function audioReady() {
   $("start").hidden = true;
   setStatus("Connected. Talk to Claude Code.", "live");
   send({ type: "can_play" }); // Audio can play now, so Prism may greet.
 }
 
 $("start").onclick = async () => {
-  await Promise.all([playCtx.resume(), micCtx.resume()]);
-  audioReady();
+  const { ctx } = await micContext();
+  await Promise.all([playCtx.resume(), ctx.resume()]);
+  if (state === State.IN_CALL && mic) audioReady();
 };
+
+function stopTracks(stream) {
+  for (const track of stream.getTracks()) track.stop();
+}
+
+// Ends what the call had going: its audio, the mic (the browser's recording mark goes too) and
+// the Start button. The audio contexts stay, allowed to play.
+function dropCall() {
+  $("start").hidden = true;
+  stopAll();
+  if (mic) {
+    if (mic.source) mic.source.disconnect();
+    if (mic.stream) stopTracks(mic.stream);
+    mic = null;
+  }
+}
 
 // --- Reply audio --------------------------------------------------------------------------
 
@@ -196,4 +283,4 @@ function stopAll() {
   if (playCtx) cursor = playCtx.currentTime;
 }
 
-connect();
+enter(State.WAITING);

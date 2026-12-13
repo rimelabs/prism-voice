@@ -1,20 +1,29 @@
 """One voice per machine: the bridge that has it serves the voice page; /prism in another
 session takes it over, and /prism back here takes it back.
 
-Each /prism session runs its own bridge, page, mic and Prism call. Two at once can't share the
-port, and on two ports both pages would hear the mic and both Prisms could answer. So bridges
-find each other through a Unix socket in the user's runtime folder (mode 700: only this user's
-bridges can ask), and a bridge asks the one that has the voice to hand it over before it binds
-its port. VoiceHandover owns where this bridge stands:
+Each /prism session runs its own bridge and Prism call. Two at once can't share the port, and on
+two ports both pages would hear the mic and both Prisms could answer. So bridges find each other
+through a Unix socket in the user's runtime folder (mode 700: only this user's bridges can ask),
+and a bridge asks the one that has the voice to hand it over before it binds its port.
+VoiceHandover owns where this bridge stands:
 
     TAKING ──the holder handed over, or there was none──► (port bound) HOLDING
     TAKING ──the port is held by something that isn't a bridge──► PORT_TAKEN
     HOLDING ──another bridge asks──► HANDING_OVER
     HANDING_OVER ──call ended, memory written, port released──► HANDED_OVER
     HANDED_OVER, PORT_TAKEN ──/prism in this session──► TAKING
+    HOLDING ──/prism off, the session ended, or the call ended by voice──► STOPPING
 
-The holder answers only once its call has ended and its memory record is written, so a bridge
-in the same project that reads memory after the answer sees that call.
+Only a HOLDING bridge takes a page. The holder answers only once its call has ended and its
+memory record is written, so a bridge in the same project that reads memory after the answer
+sees that call.
+
+One window per machine: every bridge serves the page under the same window key, kept in the same
+folder (mode 600), so a page left open finds whichever bridge holds the port next and takes its
+call, with no new window and no new link. A bridge that lets go of the voice with a page attached
+keeps the key for that page; with none attached it deletes it, so the next bridge knows no window
+waits and opens one at once, under a new key. The key never leaves this user's files, the band
+and the browser: other users on the machine can reach the port but can't read the folder.
 """
 
 from __future__ import annotations
@@ -23,15 +32,20 @@ import asyncio
 import contextlib
 import json
 import os
+import re
+import secrets
 import stat
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
 from aiohttp import web
 
 SOCKET_NAME = "voice.sock"
+WINDOW_KEY_NAME = "window.key"
+WINDOW_KEY = re.compile(r"[A-Za-z0-9_-]{22,64}")  # As secrets.token_urlsafe(16) and longer.
 ASK = {"type": "hand over"}
 HANDED_OVER_REPLY = {"type": "handed over"}
 NOT_HOLDING_REPLY = {"type": "not holding"}
@@ -39,6 +53,7 @@ NOT_HOLDING_REPLY = {"type": "not holding"}
 HANDOVER_WAIT_S = 15.0
 BIND_TRIES = 20  # Right after a handover the port is free; this covers a slow close.
 BIND_RETRY_S = 0.1
+CLOSE_CONNECTIONS_S = 1.0  # By now the call is over; a request still running gets this long.
 
 
 class Holding(Enum):
@@ -47,6 +62,16 @@ class Holding(Enum):
     HANDING_OVER = "another bridge asked: the call ends, memory is written, the port goes"
     HANDED_OVER = "another session has the voice; /prism here takes it back"
     PORT_TAKEN = "the port is held by something that isn't a bridge; /prism here tries again"
+    STOPPING = "this bridge is exiting: no new page; the port goes"
+
+
+@dataclass(frozen=True)
+class WindowKey:
+    """The voice page's path on the port: http://localhost:<port>/<value>/."""
+
+    value: str
+    # An earlier bridge let go with its page attached: that page may be waiting for this one.
+    page_may_wait: bool
 
 
 class PortTaken(Exception):
@@ -79,6 +104,7 @@ class VoiceHandover:
         self.port = port
         self.log = log
         self.holding = Holding.TAKING
+        self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._asks: asyncio.Server | None = None
         self._give_up: Callable[[], Awaitable[None]] | None = None
@@ -86,6 +112,14 @@ class VoiceHandover:
     @property
     def _socket(self) -> Path:
         return self.folder / SOCKET_NAME
+
+    @property
+    def _window_key_file(self) -> Path:
+        return self.folder / WINDOW_KEY_NAME
+
+    @property
+    def serves_pages(self) -> bool:
+        return self.holding is Holding.HOLDING
 
     # --- Taking the voice --------------------------------------------------------------------
     async def ask_holder(self) -> bool:
@@ -130,7 +164,7 @@ class VoiceHandover:
                     self.holding = Holding.PORT_TAKEN
                     raise PortTaken(self.port, error) from None
                 await asyncio.sleep(BIND_RETRY_S)
-        self._site = site
+        self._runner, self._site = runner, site
         await self._listen()
         self.holding = Holding.HOLDING
         port = site._server.sockets[0].getsockname()[1]  # The port 0 became.
@@ -145,6 +179,53 @@ class VoiceHandover:
             self._socket.unlink()  # The last holder's, or one a dead bridge left.
         self._asks = await asyncio.start_unix_server(self._answer, path=str(self._socket))
         os.chmod(self._socket, 0o600)
+
+    # --- The window key ----------------------------------------------------------------------
+    def window_key(self) -> WindowKey:
+        """The key the last holder left, or a new one saved for the next bridge. Read after the
+        holder has answered: it decides, as it lets go, whether to leave its key."""
+        if not self._folder_is_private():
+            return WindowKey(secrets.token_urlsafe(16), page_may_wait=False)
+        if (left := self._read_window_key()) is not None:
+            return WindowKey(left, page_may_wait=True)
+        key = secrets.token_urlsafe(16)
+        try:
+            self._write_window_key(key)
+        except OSError as error:
+            self.log("handover", "window_key.unsaved", error=type(error).__name__)
+        return WindowKey(key, page_may_wait=False)
+
+    def let_go_of_window_key(self, page_attached: bool) -> None:
+        """As this bridge lets go of the voice: an attached page keeps the key, to find the next
+        bridge; with none, the key goes, so the next bridge opens a window at once."""
+        if page_attached:
+            return
+        with contextlib.suppress(FileNotFoundError):
+            self._window_key_file.unlink()
+
+    def _read_window_key(self) -> str | None:
+        """The saved key, if the file is this user's own, private, and holds a key."""
+        try:
+            fd = os.open(self._window_key_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        with os.fdopen(fd) as file:
+            info = os.fstat(file.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077):
+                return None
+            key = file.read(100).strip()
+        return key if WINDOW_KEY.fullmatch(key) else None
+
+    def _write_window_key(self, key: str) -> None:
+        """Written whole under another name, then renamed: a reader never sees half a key."""
+        draft = self.folder / f"{WINDOW_KEY_NAME}.{os.getpid()}"
+        with contextlib.suppress(FileNotFoundError):
+            draft.unlink()
+        fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as file:
+            file.write(key)
+        os.replace(draft, self._window_key_file)
 
     def _folder_is_private(self) -> bool:
         """The folder exists, is this user's, and no one else can enter it."""
@@ -180,14 +261,25 @@ class VoiceHandover:
         finally:
             writer.close()
 
+    def stop(self) -> None:
+        """The bridge is exiting: no new page attaches while the port goes."""
+        self.holding = Holding.STOPPING
+
     async def release(self) -> None:
-        """Frees the port and stops listening for asks."""
+        """Frees the port, closes the connections browsers keep open to it, and stops listening
+        for asks."""
         if self._asks is not None:
             self._asks.close()  # Unlinks the socket, unless another holder's replaced it.
             self._asks = None
         if self._site is not None:
             await self._site.stop()
             self._site = None
+        if self._runner is not None and self._runner.server is not None:
+            # A browser reuses an idle connection for its next request to the port, even one
+            # for the next bridge's page: closed, the request goes to whoever binds it next.
+            # Idle ones close at once; a request still running gets CLOSE_CONNECTIONS_S.
+            self._runner.server.pre_shutdown()
+            await self._runner.server.shutdown(CLOSE_CONNECTIONS_S)
 
 
 def _message(line: bytes) -> dict | None:

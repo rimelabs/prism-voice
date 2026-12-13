@@ -1,11 +1,13 @@
-"""The voice page's server, on 127.0.0.1 behind a random token.
+"""The voice page's server, on 127.0.0.1 behind the window key.
 
-    GET /<token>/            the page
-    GET /<token>/<file>      its script, style and mic worklet
-    GET /<token>/ws          the call: mic PCM16 frames up (binary), JSON both ways
+    GET /<key>/            the page; a waiting page asks it (HEAD) whether a bridge is here
+    GET /<key>/<file>      its script, style and mic worklet
+    GET /<key>/ws          the call: mic PCM16 frames up (binary), JSON both ways
 
-One page at a time: a second one is told a call is open and closed. When another session takes
-the voice (handover.py), the page is told so and closed; its token is not the new bridge's.
+Every bridge of this user serves the same key (handover.py), so one page outlives the bridges:
+when a bridge lets go of the voice, its page waits and joins the next one on the port. A bridge
+that is letting go answers 503, and the page tries again. One page at a time: a second one is
+told another window has the call, and closed.
 
 Only requests to a loopback name are served (Host localhost, 127.0.0.1 or [::1], any port, so a
 port forwarded by VS Code or ssh -L works): a site that rebinds its DNS name to 127.0.0.1 still
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -31,6 +34,8 @@ WEB = Path(__file__).parent / "web"
 FILES = {"app.js": "text/javascript", "app.css": "text/css", "mic-worklet.js": "text/javascript"}
 SEND_QUEUE = 2000  # Messages for the page; past it the page is too slow and is dropped.
 LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]"}
+ANOTHER_WINDOW = "Another voice window has the call. You can close this one."
+LETTING_GO = "The voice is moving between sessions. Try again in a moment."
 
 
 def _host_name(host: str) -> str:
@@ -86,30 +91,68 @@ class WebPage:
             async with asyncio.timeout(timeout_s):
                 await self._out.join()
 
+    async def until_closed(self) -> None:
+        """Between calls: drops what the page sends until it leaves."""
+        while await self.read() is not None:
+            pass
+
 
 class Bridge:
+    """Serves the page and runs its calls. The page attached stays until it leaves or the voice
+    goes: a call runs on it, and after Prism refused or failed, the page shows why until /prism
+    in this session asks for another."""
+
     def __init__(self, settings: CallSettings, desk: Desk, *, rime_key: str,
-                 log: Callable[..., None], token: str):
+                 log: Callable[..., None], window_key: str,
+                 serves_pages: Callable[[], bool] = lambda: True):
         self.settings = settings
         self.desk = desk
         self.rime_key = rime_key
         self.log = log
-        self.token = token
-        self._call: asyncio.Task[None] | None = None
-        self._call_page: WebPage | None = None  # The page of the call that runs, if one does.
+        self.window_key = window_key  # Set again each time this bridge takes the voice.
+        self._serves_pages = serves_pages  # Whether this bridge holds the voice.
+        self._page: WebPage | None = None
+        self._page_attached = asyncio.Event()  # Set while a page is attached.
+        self._call: asyncio.Task[None] | None = None  # The attached page's call, if one runs.
+        self._call_again = asyncio.Event()  # /prism asked for a new call on the page.
         self._rime: Rime | None = None
 
     def app(self) -> web.Application:
         app = web.Application(middlewares=[loopback_only])
-        app.router.add_get(f"/{self.token}/", self._page)
-        app.router.add_get(f"/{self.token}/ws", self._socket)
-        app.router.add_get(f"/{self.token}/{{name}}", self._file)
+        app.router.add_get("/{key}/", self._page_file)
+        app.router.add_get("/{key}/ws", self._socket)
+        app.router.add_get("/{key}/{name}", self._file)
         return app
 
-    async def _page(self, request: web.Request) -> web.StreamResponse:
+    @property
+    def has_page(self) -> bool:
+        return self._page is not None
+
+    async def page_attached_within(self, timeout_s: float) -> bool:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(timeout_s):
+                await self._page_attached.wait()
+        return self.has_page
+
+    def _letting_go(self) -> web.HTTPServiceUnavailable:
+        """The answer while this bridge doesn't hold the voice. It closes the connection: a
+        browser would otherwise keep asking this bridge over it after the port is the next one's."""
+        answer = web.HTTPServiceUnavailable(text=LETTING_GO, headers={"Cache-Control": "no-store"})
+        answer.force_close()
+        return answer
+
+    def _known_key(self, request: web.Request) -> None:
+        if not hmac.compare_digest(request.match_info["key"].encode(), self.window_key.encode()):
+            raise web.HTTPNotFound()
+
+    async def _page_file(self, request: web.Request) -> web.StreamResponse:
+        self._known_key(request)
+        if not self._serves_pages():
+            raise self._letting_go()
         return web.FileResponse(WEB / "index.html", headers={"Cache-Control": "no-store"})
 
     async def _file(self, request: web.Request) -> web.StreamResponse:
+        self._known_key(request)
         name = request.match_info["name"]
         if name not in FILES:
             raise web.HTTPNotFound()
@@ -117,23 +160,27 @@ class Bridge:
                                                      "Cache-Control": "no-store"})
 
     async def _socket(self, request: web.Request) -> web.StreamResponse:
+        self._known_key(request)
         if "Origin" not in request.headers:
             raise web.HTTPForbidden(text="This socket serves only its own page.")
+        if not self._serves_pages():
+            raise self._letting_go()
         ws = web.WebSocketResponse(max_msg_size=1 << 20)
         await ws.prepare(request)
         page = WebPage(ws)
         pump = asyncio.create_task(page.pump())
         try:
-            if self._call is not None and not self._call.done():
-                page.show({"type": "status", "state": "busy",
-                           "detail": "A voice window is already open for this session."})
+            if self._page is not None:
+                page.show({"type": "status", "state": "busy", "detail": ANOTHER_WINDOW})
                 return ws
-            # The call runs in its own task, so aiohttp cancelling this handler when the page
-            # goes can't cut its cleanup short.
-            self._call_page = page
-            self._call = asyncio.create_task(self._run_call(page))
-            await asyncio.shield(self._call)
+            self._page = page
+            self._page_attached.set()
+            self.log("bridge", "page.attached")
+            await self._calls_on(page)
         finally:
+            if self._page is page:
+                self._page = None
+                self._page_attached.clear()
             if not ws.closed:
                 await page.flush(1.0)
             pump.cancel()
@@ -141,6 +188,30 @@ class Bridge:
                 await pump
             await ws.close()
         return ws
+
+    async def _calls_on(self, page: WebPage) -> None:
+        """Runs the page's call, and another each time /prism asks after one Prism refused or
+        failed, until the page leaves."""
+        while True:
+            self._call_again.clear()
+            # The call runs in its own task, so aiohttp cancelling this handler when the page
+            # goes can't cut its cleanup short.
+            self._call = asyncio.create_task(self._run_call(page))
+            await asyncio.shield(self._call)
+            if page.ws.closed or not await self._asked_again(page):
+                return
+
+    async def _asked_again(self, page: WebPage) -> bool:
+        """True once /prism asks for a new call; False once the page leaves."""
+        again = asyncio.create_task(self._call_again.wait())
+        left = asyncio.create_task(page.until_closed())
+        try:
+            done, _ = await asyncio.wait({again, left}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (again, left):
+                task.cancel()
+            await asyncio.gather(again, left, return_exceptions=True)
+        return again in done and not page.ws.closed
 
     async def _run_call(self, page: WebPage) -> None:
         if self._rime is None:
@@ -151,15 +222,26 @@ class Bridge:
         finally:
             self.log("bridge", "call.end")
 
+    def call_again(self) -> bool:
+        """/prism in this session after Prism refused or failed the call: a new one runs on the
+        attached page. False when no page is attached, or its call still runs."""
+        if self._page is None or (self._call is not None and not self._call.done()):
+            return False
+        self._call_again.set()
+        return True
+
     async def end_call(self, notice: str) -> None:
-        """Ends the page's call, if one runs, as when the page leaves: Prism's conversation
-        closes and the call's memory is written. The page is told why first, and closed."""
-        call, page = self._call, self._call_page
-        if call is None or call.done() or page is None:
+        """The voice goes to another session: the attached page's call ends as when the page
+        leaves (Prism's conversation closes, the call's memory is written), and the page is told
+        why and closed. It waits for the next bridge."""
+        page, call = self._page, self._call
+        if page is None:
             return
         page.show({"type": "status", "state": "moved", "detail": notice})
         await page.flush(1.0)
         await page.ws.close()
+        if call is None or call.done():
+            return
         try:
             async with asyncio.timeout(10):
                 await asyncio.shield(call)
@@ -172,5 +254,7 @@ class Bridge:
             self._call.cancel()
             with contextlib.suppress(BaseException):
                 await self._call
+        if self._page is not None:
+            await self._page.ws.close()
         if self._rime is not None:
             await self._rime.close()

@@ -71,7 +71,8 @@ Claude Code: working on "add a test for the date parser"
   to keep going?".
 - In a new session, "What did we do last time?" or "Where were we?" gets a short answer from
   Prism's [memory](#memory) of the project. For details, it asks Claude Code.
-- `/prism off` ends voice. `/prism` while it runs opens the window again.
+- `/prism off` ends voice; the window stays open and waits, mic off. `/prism` again, here or
+  in any session, talks through it. `/prism` while voice runs opens the window if you closed it.
 - One voice per computer: `/prism` in another session [takes it over](#one-voice-per-computer).
 - During a long task, Prism says how it's going every 5 minutes if nobody speaks. The
   Progress lines option turns that off.
@@ -105,19 +106,25 @@ session, as before.
 
 ## One voice per computer
 
-Only one session listens at a time. `/prism` in a second session takes the voice from the
-first, even an idle one, so a session you forgot about never blocks the port:
+Only one session listens at a time, through one voice window. `/prism` in a second session takes
+the voice from the first, even an idle one, so a session you forgot about never blocks the port:
 
 1. The first session's call ends as if you had hung up. Its Prism conversation closes, its call
    is written to [memory](#memory), and it frees the port. Its band says "voice moved to
-   another session", and its voice window closes.
-2. The second session opens its own window and a fresh Prism call. Prism knows that session and
+   another session".
+2. The voice window stays open and starts the second session's call: no new window, no new
+   link, no click. It drops everything of the first call. Prism knows the second session and
    the project's memory, nothing else of the first session.
 3. Claude Code's work in the first session goes on. Its results wait, and Prism says them when
    that session has the voice again.
 
 `/prism` in the first session takes the voice back the same way. A port held by another
 program still fails with a message that says so.
+
+The window outlives the sessions. After `/prism off`, or when a session ends, it frees the mic
+and says "Voice is off"; `/prism` in any session talks through it again. Only when no window is
+open does `/prism` open one (or show its link). A second window on the same link says another
+window has the call, and stays out.
 
 ## Where it runs
 
@@ -131,8 +138,10 @@ The bridge serves the page on `127.0.0.1:8790` (the Port option changes it).
 | Cloud sessions (claude.ai/code) | Not supported yet. |
 
 When Claude Code runs on another machine, no window opens there; the band shows the link
-instead. The page is `http://localhost:8790/<token>/`. Through a forwarded port it is still
-`localhost` to your browser, which lets it use the mic.
+instead. The page is `http://localhost:8790/<key>/`, the same for all your sessions while the
+window is open, so one tab serves them all. Through a forwarded port it is still `localhost` to
+your browser, which lets it use the mic. In a plain browser tab, click Start once; it lasts as
+long as the tab.
 
 Prism can run elsewhere too. For a Prism on your tailnet, set Prism URL to
 `wss://<machine>.<tailnet>.ts.net:<port>/v1/realtime`: no key needed, and Delegation stays
@@ -180,22 +189,41 @@ CONNECTING, LIVE ──key refused, or 5 failed connects──► CLOSED
 ```
 
 The page answers only to `localhost`, `127.0.0.1` or `[::1]` and only from its own origin, under
-a random token; another website can't reach it, even by DNS rebinding.
+a random key; another website can't reach it, even by DNS rebinding.
 
 Bridges hand the voice over through a Unix socket in your runtime folder
 (`$XDG_RUNTIME_DIR/prism-voice`, mode 700), so only your own sessions can ask. A bridge answers
 only once its call has ended and its memory is written, and only then does the new one read
-memory and bind the port:
+memory and bind the port. Only a bridge that is HOLDING takes a page:
 
 ```
 TAKING ──the holder handed over, or there was none; port bound──► HOLDING
 TAKING ──port held by another program──► PORT_TAKEN
 HOLDING ──another session asks──► HANDING_OVER ──call ended, memory written, port freed──► HANDED_OVER
 HANDED_OVER, PORT_TAKEN ──/prism in this session──► TAKING
+HOLDING ──/prism off, the session ended, or the call ended by voice──► STOPPING
 ```
 
-The new session's page is a new page under its own token: the old window can't reach it, so
-nothing of the old call shows there.
+The page's key is in the same folder (`window.key`, mode 600), so every bridge serves the page
+at the same link and other users on the machine can't read it. A bridge that lets go of the
+voice with a window attached keeps the key, and the next bridge waits up to 2 seconds for that
+window before it opens one. With no window attached it deletes the key: the next bridge opens a
+window at once, under a new key. As it lets go, a bridge also closes the connections browsers
+keep open to the port, so a page's next request reaches the next bridge.
+
+The page never reloads, so one Start click lasts. Its own state:
+
+```
+WAITING ──a bridge with the voice serves this page──► JOINING ──its call starts──► IN_CALL
+WAITING ──nothing on the port, or the bridge there is letting go──► WAITING, again in half a second
+WAITING ──the bridge there serves another key──► OUT_OF_DATE
+JOINING ──another window has the call──► ANOTHER_WINDOW
+IN_CALL ──Prism failed, the call ended, or the voice is moving──► CALL_OVER
+CALL_OVER ──/prism after Prism failed: a new call──► IN_CALL
+JOINING, IN_CALL, CALL_OVER ──the bridge closed the socket──► WAITING
+```
+
+Outside IN_CALL the mic is off. Entering WAITING drops the last call's audio and status.
 
 ## Develop
 

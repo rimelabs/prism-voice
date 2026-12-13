@@ -1,9 +1,12 @@
 """One voice per machine: /prism in a second session takes the voice from the first, and /prism
-back in the first takes it back.
+back in the first takes it back. One window per machine: the voice window left open takes the
+next session's call, and a window opens only when none is left open.
 
-Two real bridge children, as two sessions' plugins run them, on the same port and one fake
-Prism server. The test is both plugins (stdin and stdout) and both voice pages (WebSockets), and
-asserts what each gets: the band's view, the page's status, and what each Prism hears.
+Real bridge children, as the sessions' plugins run them, on the same port and one fake Prism
+server. The test is the plugins (stdin and stdout), the voice page (a WebSocket that rejoins the
+port as the page's script does) and, where it matters, the browser a window opens in (a fake
+Chromium on PATH that writes down each window). It asserts what each gets: the band's view, the
+page's status, the windows opened, and what each Prism hears.
 """
 
 import asyncio
@@ -18,10 +21,15 @@ import aiohttp
 from fakes import WAIT_S, FakePrism
 from test_main import ROOT, fake_prism_server
 
+from prism_voice.__main__ import PAGE_WAIT_S
+
 A_HISTORY = "A's own typed prompt: rename the parser module"
 B_HISTORY = "B's own typed prompt: write the release notes"
 A_REQUEST = "add a test for the parser"
 A_RESULT = "Added the parser test, and all tests pass."
+C_HISTORY = "C's own typed prompt: bump the version"
+REMOTE_MARKS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "REMOTE_CONTAINERS", "CODESPACES")
+HANDOVER_CAP_S = 10.0  # The holder closes its Prism conversation and writes memory first.
 
 
 def free_port() -> int:
@@ -41,12 +49,18 @@ class Session:
 
     @classmethod
     async def start(cls, tmp_path: Path, name: str, prism_url: str, port: int, project: str,
-                    history: str) -> "Session":
+                    history: str, desktop: Path | None = None) -> "Session":
+        """desktop: a folder with a browser in it; the session then runs on a desktop and may
+        open windows. Without one, it opens none."""
         env = {**os.environ, "PRISM_VOICE_PRISM_URL": prism_url, "PRISM_VOICE_NO_WINDOW": "1",
                "PRISM_VOICE_DATA_DIR": str(tmp_path / "data"), "PRISM_VOICE_PORT": str(port),
                "PRISM_VOICE_LOG_DIR": str(tmp_path / f"logs-{name}"),
                "PRISM_VOICE_PROJECT": project, "PYTHONPATH": str(ROOT / "src")}
         env.pop("RIME_API_KEY", None)
+        if desktop is not None:
+            for name in (*REMOTE_MARKS, "PRISM_VOICE_NO_WINDOW"):
+                env.pop(name, None)
+            env.update(PATH=str(desktop), DISPLAY=":0")
         child = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "prism_voice", env=env, cwd=tmp_path,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -67,6 +81,11 @@ class Session:
     @property
     def view(self) -> dict:
         return [c for c in self.commands if c["type"] == "view"][-1]
+
+    @property
+    def served(self) -> str:
+        """The page's URL, as the band last showed it."""
+        return [c["page"] for c in self.commands if c["type"] == "view" and c["page"]][-1]
 
     async def until(self, predicate, timeout: float = WAIT_S) -> None:
         async with asyncio.timeout(timeout):
@@ -96,6 +115,53 @@ class Session:
 async def open_page(http: aiohttp.ClientSession, url: str):
     origin = "/".join(url.split("/", 3)[:3])
     return await http.ws_connect(url + "ws", headers={"Origin": origin})
+
+
+async def page_rejoins(http: aiohttp.ClientSession, url: str):
+    """What the voice page left open does once its bridge lets go: asks the port until a bridge
+    that has the voice serves its key, then joins it."""
+    async with asyncio.timeout(HANDOVER_CAP_S):
+        while True:
+            with contextlib.suppress(aiohttp.ClientConnectionError):
+                async with http.head(url) as answer:
+                    if answer.status == 200:
+                        return await open_page(http, url)
+                    assert answer.status == 503, answer.status  # A bridge letting go.
+            await asyncio.sleep(0.1)
+
+
+def desktop(tmp_path: Path) -> tuple[Path, Path]:
+    """A desktop's PATH with only a Chromium in it, which writes down each window it opens
+    instead; and that record."""
+    folder, record = tmp_path / "bin", tmp_path / "windows-opened"
+    folder.mkdir()
+    browser = folder / "chromium"
+    browser.write_text('#!/bin/sh\nfor arg in "$@"; do case "$arg" in --app=*) '
+                       f'echo "${{arg#--app=}}" >> {record};; esac; done\n')
+    browser.chmod(0o755)
+    return folder, record
+
+
+def windows_opened(record: Path) -> list[str]:
+    return record.read_text().split() if record.exists() else []
+
+
+async def until_windows(record: Path, count: int) -> list[str]:
+    async with asyncio.timeout(WAIT_S):
+        while len(windows_opened(record)) < count:
+            await asyncio.sleep(0.02)
+    return windows_opened(record)
+
+
+async def page_statuses_until(page, state: str) -> list[dict]:
+    seen = []
+    async with asyncio.timeout(WAIT_S):
+        while not seen or seen[-1]["state"] != state:
+            message = await page.receive()
+            assert message.type is aiohttp.WSMsgType.TEXT, f"closed first; saw {seen}"
+            if (status := json.loads(message.data))["type"] == "status":
+                seen.append(status)
+    return seen
 
 
 async def page_statuses_until_closed(page) -> list[dict]:
@@ -138,7 +204,7 @@ def remembered(tmp_path: Path, project: str) -> list[list[str]]:
     return [[r["asked"] for r in call["requests"]] for call in data["calls"]]
 
 
-async def test_prism_in_another_session_takes_the_voice_and_a_result_waits_for_its_session(
+async def test_prism_in_another_session_takes_the_voice_and_its_window_and_a_result_waits(
         tmp_path):
     prisms: list[FakePrism] = []
     runner, prism_url = await fake_prism_server(prisms)
@@ -154,7 +220,6 @@ async def test_prism_in_another_session_takes_the_voice_and_a_result_waits_for_i
             await voice_task(a, prism_a, A_REQUEST, "call_1")
 
             b = await Session.start(tmp_path, "b", prism_url, port, "/work/notes", B_HISTORY)
-            url_b = (await b.view_until("waiting for page"))["page"]
             # A gave the voice up: its band says so, its page was told and closed, its Prism
             # conversation is closed, and its port is B's.
             assert (await a.view_until("moved"))["work"] == "working"
@@ -162,13 +227,12 @@ async def test_prism_in_another_session_takes_the_voice_and_a_result_waits_for_i
             assert statuses[-1]["state"] == "moved"
             assert "another Claude Code session" in statuses[-1]["detail"]
             assert prism_a.closed
-            assert f":{port}/" in url_b and url_b != url_a
-            # A's page can't reach B: B serves its own token only, so B's page starts afresh.
-            async with http.get(url_a) as response:
-                assert response.status == 404
-
-            page_b = await open_page(http, url_b)
+            # The window stays: B serves the page where A did, and the page joins B's call.
+            page_b = await page_rejoins(http, url_a)
             prism_b = await connected(prisms, 2)
+            assert b.served == url_a
+            first_b = await page_statuses_until(page_b, "listening")
+            assert [m["state"] for m in first_b] == ["connecting", "listening"]
             await prism_b.until(lambda: prism_b.system_notes())  # The recap: B's history.
             told_b = everything_told(prism_b)
             assert B_HISTORY in told_b
@@ -184,14 +248,14 @@ async def test_prism_in_another_session_takes_the_voice_and_a_result_waits_for_i
             # Nor does the result take the voice back: B keeps it until /prism in A.
             assert a.view["voice"] == "moved" and b.view["voice"] == "listening"
 
-            # /prism in A takes the voice back; the result is said there.
+            # /prism in A takes the voice back, and the window with it; the result is said there.
             await a.send({"type": "open"})
             assert (await b.view_until("moved"))["voice"] == "moved"
-            url_a2 = (await a.view_until("waiting for page"))["page"]
             await page_statuses_until_closed(page_b)
             assert prism_b.closed
-            page_a2 = await open_page(http, url_a2)
+            page_a2 = await page_rejoins(http, url_a)
             prism_a2 = await connected(prisms, 3)
+            assert a.served == url_a
             await prism_a2.until(lambda: A_RESULT in everything_told(prism_a2))
             assert A_RESULT not in everything_told(prism_b)
             await page_a2.close()
@@ -267,6 +331,86 @@ async def test_an_idle_session_holding_the_port_hands_it_over(tmp_path):
         assert f":{port}/" in (await b.view_until("waiting for page"))["page"]
         await a.view_until("moved")
         assert not prisms  # Neither opened a Prism conversation for it.
+    finally:
+        await a.stop()
+        if b is not None:
+            await b.stop()
+        await runner.cleanup()
+
+
+async def test_a_window_left_open_takes_the_next_sessions_call_and_no_window_opens(tmp_path):
+    """(a) B takes the voice from A, then (b, c) B stops (/prism off, or its session ended) and
+    C starts: the one window serves all three calls."""
+    prisms: list[FakePrism] = []
+    runner, prism_url = await fake_prism_server(prisms)
+    port = free_port()
+    on_path, record = desktop(tmp_path)
+    sessions = []
+    try:
+        a = await Session.start(tmp_path, "a", prism_url, port, "/work/calc", A_HISTORY, on_path)
+        sessions.append(a)
+        url = (await a.view_until("waiting for page"))["page"]
+        assert await until_windows(record, 1) == [url]  # The first window there is.
+        async with aiohttp.ClientSession() as http:
+            page = await open_page(http, url)
+            await connected(prisms, 1)
+
+            b = await Session.start(tmp_path, "b", prism_url, port, "/work/notes", B_HISTORY,
+                                    on_path)
+            sessions.append(b)
+            await page_statuses_until_closed(page)
+            page = await page_rejoins(http, url)
+            prism_b = await connected(prisms, 2)
+            await b.view_until("listening")
+            assert B_HISTORY in everything_told(prism_b)
+
+            await b.stop()  # Its plugin closed stdin: /prism off, or the session ended.
+            await page_statuses_until_closed(page)
+            c = await Session.start(tmp_path, "c", prism_url, port, "/work/site", C_HISTORY,
+                                    on_path)
+            sessions.append(c)
+            page = await page_rejoins(http, url)
+            prism_c = await connected(prisms, 3)
+            await c.view_until("listening")
+            told_c = everything_told(prism_c)
+            assert C_HISTORY in told_c and B_HISTORY not in told_c and A_HISTORY not in told_c
+            await asyncio.sleep(0.3)  # A window opened late would show by now.
+            assert windows_opened(record) == [url]
+            await page.close()
+    finally:
+        for session in sessions:
+            await session.stop()
+        await runner.cleanup()
+
+
+async def test_with_no_window_left_open_the_next_session_opens_one_at_once(tmp_path):
+    prisms: list[FakePrism] = []
+    runner, prism_url = await fake_prism_server(prisms)
+    port = free_port()
+    on_path, record = desktop(tmp_path)
+    a = await Session.start(tmp_path, "a", prism_url, port, "/work/calc", A_HISTORY, on_path)
+    b = None
+    try:
+        url_a = (await a.view_until("waiting for page"))["page"]
+        await until_windows(record, 1)
+        async with aiohttp.ClientSession() as http:
+            page = await open_page(http, url_a)
+            # The page's files come on another connection, which the browser keeps open.
+            async with http.get(url_a + "app.js") as loaded:
+                assert loaded.status == 200 and await loaded.read()
+            await connected(prisms, 1)
+            await page.close()  # The user closed the window.
+            await a.view_until("waiting for page")
+
+            started = asyncio.get_running_loop().time()
+            b = await Session.start(tmp_path, "b", prism_url, port, "/work/notes", B_HISTORY,
+                                    on_path)
+            opened = await until_windows(record, 2)
+            assert asyncio.get_running_loop().time() - started < PAGE_WAIT_S  # No wait for it.
+            # Under a new key: no page waits on the old one.
+            assert opened[1] == b.served != url_a
+            async with http.get(b.served) as loaded:  # Not on the connection A kept open.
+                assert loaded.status == 200
     finally:
         await a.stop()
         if b is not None:
