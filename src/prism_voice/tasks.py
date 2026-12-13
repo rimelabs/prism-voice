@@ -52,13 +52,22 @@ _ENDED_AS = {"answer": TaskState.DONE, "aborted": TaskState.STOPPED,
 class Task:
     id: str
     origin: Origin
-    request: str
+    request: str  # The user's words: how the task is named to the user and to Prism.
+    # What Claude Code receives, when it is more than the request: the voice conversation.
+    prompt: str | None = None
     state: TaskState = TaskState.QUEUED
     turn: str | None = None
     steps: list[str] = field(default_factory=list)
     answer: str | None = None
     started_at: float | None = None
     ended_at: float | None = None
+
+    def prompt_text(self) -> str:
+        return self.prompt if self.prompt is not None else self.request
+
+    def set_words(self, request: str, prompt: str | None) -> None:
+        self.request = request
+        self.prompt = prompt if prompt != request else None
 
     def label(self) -> str:
         return f'"{self.request}"' if self.request else "a request"
@@ -95,13 +104,16 @@ class TaskBoard:
         self._tasks.append(task)
         return task
 
-    def add_voice(self, request: str) -> Task:
-        return self._new(Origin.VOICE, request)
+    def add_voice(self, request: str, prompt: str | None = None) -> Task:
+        task = self._new(Origin.VOICE, request)
+        task.set_words(request, prompt)
+        return task
 
-    def add_to_request(self, task: Task, more: str) -> None:
-        """More words for a voice request not yet sent to Claude Code."""
+    def add_to_request(self, task: Task, more: str, prompt: str) -> None:
+        """More words for a voice request not yet sent to Claude Code, and its prompt with
+        them."""
         if task.state is TaskState.QUEUED:
-            task.request = f"{task.request}\n{more.strip()}"
+            task.set_words(f"{task.request}\n{more.strip()}", prompt)
 
     def typed(self, text: str) -> Task:
         return self._new(Origin.TYPED, text)

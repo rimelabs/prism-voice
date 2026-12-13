@@ -11,6 +11,7 @@ import pytest
 from conftest import running_call
 
 from prism_voice import wire
+from prism_voice.conversation import VOICE_HEADER
 
 QUIET_S = 0.3
 
@@ -67,15 +68,37 @@ async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypat
         assert submit["text"] == "add a test for the parser"
 
 
-async def test_prisms_own_lines_never_reach_claude_code(monkeypatch, tmp_path):
+async def test_prisms_own_question_goes_with_the_users_answer(monkeypatch, tmp_path):
+    # Prism asked "Want me to commit them now?" on its own; "Yes." alone reached Claude Code,
+    # which answered that nothing was committed and did nothing.
     async with running_call(monkeypatch, tmp_path) as call:
-        say(call.prism, "item_1", "fix it")
-        call.prism.agent_said("resp_q", "Do you mean the failing parser test?")
-        say(call.prism, "item_2", "yes, that one")
+        say(call.prism, "item_1", "so is it committed?")
+        call.prism.agent_said("resp_q", "No, not yet. Want me to commit it now?")
+        say(call.prism, "item_2", "Yes.")
+        call.prism.delegate("resp_1", "call_1")
+        call.prism.agent_said("resp_filler", "Claude Code is on it.")  # Stock: left out.
+        submit = await call.plugin.next("submit")
+        assert submit["text"] == (
+            f"{VOICE_HEADER}\n"
+            "User: so is it committed?\n"
+            "Voice assistant: No, not yet. Want me to commit it now?\n"
+            "User: Yes.")
+        # The band and Prism still name the task by the user's words.
+        assert call.desk.board.latest().label() == '"so is it committed?\nYes."'
+
+
+async def test_a_line_the_user_cut_off_goes_as_far_as_it_was_played(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.prism.agent_said("resp_r", "Powers and modulo are added. Want me to commit them?")
+        call.prism.emit("conversation.item.truncated", item_id="item_resp_r", content_index=0,
+                        audio_end_ms=1800, prism_kept_text="Powers and modulo are added.")
+        say(call.prism, "item_1", "run the tests again first")
         call.prism.delegate("resp_1", "call_1")
         submit = await call.plugin.next("submit")
-        # Prism's question stays out, so "that one" loses what it pointed at.
-        assert submit["text"] == "fix it\nyes, that one"
+        assert submit["text"] == (
+            f"{VOICE_HEADER}\n"
+            "Voice assistant: Powers and modulo are added.\n"
+            "User: run the tests again first")
 
 
 async def test_words_said_right_after_the_hand_off_join_the_request(monkeypatch, tmp_path):
@@ -93,6 +116,23 @@ async def test_words_said_right_after_the_hand_off_join_the_request(monkeypatch,
                                   "from Celsius to Fahrenheit, and write a test for it.")
         await quiet()
         assert len(call.plugin.of("submit")) == 1
+
+
+async def test_words_said_right_after_the_hand_off_are_labelled_the_users(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.prism.agent_said("resp_q", "Tests pass. Want me to commit them?")
+        say(call.prism, "item_1", "Yes, commit them,")
+        call.prism.delegate("resp_1", "call_1")
+        await asyncio.sleep(0.05)  # The request is taken before the user goes on.
+        call.prism.user_started("item_2")
+        call.prism.agent_said("resp_2", "Got it, with a short message.")
+        call.prism.user_said("item_2", "with a short message.")
+        submit = await call.plugin.next("submit")
+        assert submit["text"] == (
+            f"{VOICE_HEADER}\n"
+            "Voice assistant: Tests pass. Want me to commit them?\n"
+            "User: Yes, commit them,\n"
+            "User: with a short message.")
 
 
 async def test_a_request_of_its_own_right_after_a_hand_off_stays_its_own(monkeypatch, tmp_path):
@@ -184,7 +224,9 @@ async def test_after_a_voice_result_prism_offers_claude_codes_suggestion_and_a_y
         # "yes please" alone would mean nothing to Claude Code: its suggestion isn't in its
         # conversation.
         assert submit["text"] == ('The user was offered your suggested next prompt, "run the '
-                                  'tests", and said:\nyes please')
+                                  f'tests".\n{VOICE_HEADER}\n'
+                                  "Voice assistant: Multiply is added.\n"
+                                  "User: yes please")
 
 
 @pytest.mark.parametrize(("read_out", "offered"), [
