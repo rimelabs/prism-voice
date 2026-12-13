@@ -10,6 +10,8 @@ export type PrismVoiceBand = {
   page: string
   reach: 'window' | 'link' | 'remote'
   notice: string
+  /** Something the user can say, shown after "Tip: " while the call is live; '' when none. */
+  tip: string
 }
 
 declare module 'claude-code' {

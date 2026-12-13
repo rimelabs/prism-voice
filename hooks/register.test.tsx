@@ -96,7 +96,7 @@ const PAGE = 'http://localhost:8790/t0ken/'
 /** A view line from the bridge: the band's whole state. */
 function view(fields: Partial<PrismVoiceBand>): Line {
   return { type: 'view', voice: 'listening', muted: false, work: 'idle', task: '', page: PAGE,
-           reach: 'window', notice: '', ...fields }
+           reach: 'window', notice: '', tip: '', ...fields }
 }
 
 const SURFACES = ['terminal', 'vscode', 'desktop'] as const
@@ -257,6 +257,25 @@ test('a call ended by voice leaves the band saying so, and how to start again', 
     expect(await ui.find({ type: 'Button' })).toBeUndefined()
     await ui.unmount()
   }
+})
+
+test('in a live call the band shows the bridge\'s tip under the call\'s line, and only then', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  await startVoice($, clock)
+
+  bridge.say(view({ voice: 'listening', tip: 'say "another voice"' }))
+  await clock.settle()
+  let ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^Tip:/ }))?.text).toBe('Tip: say "another voice"')
+  await ui.unmount()
+
+  bridge.say(view({ voice: 'closed', notice: 'You ended the call.', tip: 'say "another voice"' }))
+  await clock.settle()
+  ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^Tip:/ })).toBeUndefined()
+  await ui.unmount()
 })
 
 test('only main-loop turns reach the bridge', async ($, on) => {
