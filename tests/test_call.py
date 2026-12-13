@@ -84,6 +84,15 @@ async def test_prism_is_told_questions_about_the_project_go_to_claude_code(
                           "to Claude Code.")
 
 
+async def test_prism_offers_its_voice_and_speed_when_asked_what_it_can_do(monkeypatch,
+                                                                         tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        assert ("- Asked what you or Claude Code can do, say in one sentence what Claude Code "
+                "can do, then offer that you can also change your voice or talk faster or "
+                "slower, such as: If you like, I can also switch voices or talk faster or "
+                "slower.\n") in call.prism.settings["instructions"]
+
+
 async def test_a_spoken_request_reaches_claude_code_as_the_users_words(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         say(call.prism, "item_1", "add a test for the parser")
