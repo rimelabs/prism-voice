@@ -839,7 +839,8 @@ class VoiceCall:
                     failures = 0
                     self._session = session
                     self._rounds = ToolRounds(session, self._answer_tool, self.log)
-                    self.log("prism", "connected", session=session.info.session_id)
+                    self.log("prism", "connected", session=session.info.session_id,
+                             voice=session.info.voice, speed=session.info.speed)
                     if memory := self.desk.memory_block:
                         self.log("prism", "memory.told", chars=len(memory), text=memory)
                     self._enter(Link.LIVE)
