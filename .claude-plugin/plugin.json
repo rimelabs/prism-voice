@@ -6,7 +6,7 @@
     "rime_api_key": {
       "type": "string",
       "title": "Rime API key",
-      "description": "Your Rime API key, for Prism. Not needed for a Prism running on this machine.",
+      "description": "Your Rime API key, needed only for Rime's hosted Prism.",
       "sensitive": true
     },
     "prism_url": {

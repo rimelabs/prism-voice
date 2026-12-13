@@ -75,15 +75,19 @@ When Claude Code runs on another machine, no window opens there; the band shows 
 instead. The page is `http://localhost:8790/<token>/`. Through a forwarded port it is still
 `localhost` to your browser, which lets it use the mic.
 
+Prism can run elsewhere too. For a Prism on your tailnet, set Prism URL to
+`wss://<machine>.<tailnet>.ts.net:<port>/v1/realtime`: no key needed, and Delegation stays
+`client` if that Prism has client delegation.
+
 ## Options
 
 Set them with `/config` → prism-voice.
 
 | Option | Default | |
 |---|---|---|
-| Rime API key | none | Needed for Rime's hosted Prism. |
+| Rime API key | none | Needed only for Rime's hosted Prism. |
 | Delegation | `client` | `tool` until the hosted Prism has client delegation. |
-| Prism URL | Rime's hosted Prism | Another Prism, such as one on this machine (no key needed). |
+| Prism URL | Rime's hosted Prism | Another Prism, such as one on this machine or your tailnet (no key needed). |
 | Voice | Prism's default | A Prism voice name. |
 | Port | `8790` | The voice page's port. |
 | Progress lines | on | A short spoken update every 5 minutes of silence during a long voice request. |
