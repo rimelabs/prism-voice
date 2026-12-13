@@ -40,8 +40,8 @@ from .window import open_window
 
 DEFAULT_PORT = 8790
 RIME_DOMAIN = "rime.ai"
-NO_KEY = ("No Rime API key. Set it with /config (prism-voice, Rime API key) or RIME_API_KEY, "
-          "then run /prism again.")
+NO_KEY = ("No Rime API key. Set it with /plugin configure prism-voice@prism-voice, then run "
+          "/prism again.")
 REACH_BY_WINDOW = {"app window": wire.Reach.WINDOW, "browser tab": wire.Reach.WINDOW,
                    "remote": wire.Reach.REMOTE}
 

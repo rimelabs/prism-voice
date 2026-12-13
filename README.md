@@ -8,18 +8,31 @@ session, and Prism knows what you typed.
 
 ## Install
 
+In a terminal:
+
 ```
-/plugin install prism-voice --marketplace rimelabs/prism-voice
+claude plugin install prism-voice --marketplace <this repo's git URL>
 ```
 
-You need [uv](https://docs.astral.sh/uv/) on your `PATH` (the first `/prism` installs the
-bridge's Python packages, about 30 seconds), a Rime API key, and Chrome, Edge, Chromium or
-Brave. Set the key with `/config` → prism-voice → Rime API key. Claude Code keeps it in secure
-storage, and the plugin hands it to the bridge in its environment only.
+Then, in Claude Code, run `/plugin configure prism-voice@prism-voice`. For Rime's hosted
+Prism, set:
 
-**Until Rime's hosted Prism has client delegation, set Delegation to `tool`** in `/config`.
-The default, `client`, uses Prism's client delegation API, which a Prism built from source has
-today.
+- **Rime API key**: your key. Claude Code keeps it with its credentials, not in
+  `settings.json`, and the plugin hands it to the bridge in its environment only.
+- **Delegation**: `tool`, until the hosted Prism has client delegation. The default,
+  `client`, needs a Prism that has it, such as one built from source.
+
+For another Prism, see [Where it runs](#where-it-runs).
+
+Saving reloads the plugin. Type `/prism`. (`/config` lists the other options, but not the key.)
+
+You need:
+
+- Claude Code; tested on 2.1.346.
+- [uv](https://docs.astral.sh/uv/) on your `PATH`. The first `/prism` downloads the bridge's
+  Python packages, about 36 MB, and Python 3.12 if you don't have it.
+- Chrome, Edge, Chromium or Brave, for the voice window.
+- A Rime API key, for Rime's hosted Prism only.
 
 ## Use
 
@@ -81,7 +94,7 @@ Prism can run elsewhere too. For a Prism on your tailnet, set Prism URL to
 
 ## Options
 
-Set them with `/config` → prism-voice.
+Set them with `/plugin configure prism-voice@prism-voice`. `/config` lists all but the key.
 
 | Option | Default | |
 |---|---|---|
