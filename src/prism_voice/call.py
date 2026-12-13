@@ -512,8 +512,8 @@ class Desk:
     def remember_call(self) -> None:
         """Writes what this call leaves for the next one: on hang-up, pause, and exit. Only a
         voice or speed the user chose is kept, not the configured one."""
-        speech = self.speech if self.speech != Speech(voice=self.settings.voice) else None
-        chosen = Preference(speech.voice, speech.speed) if speech is not None else None
+        chosen = (Preference(self.speech.voice, self.speech.speed)
+                  if self.speech != Speech(voice=self.settings.voice) else None)
         try:
             self.memory.remember(self.board, self.conversation, self._offered, chosen)
         except OSError as error:

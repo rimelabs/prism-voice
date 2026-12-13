@@ -184,11 +184,12 @@ class ProjectMemory:
 
     @property
     def preference(self) -> Preference | None:
-        """The voice and speed chosen in the newest call that chose any."""
-        for call in self._calls:
-            if call.voice is not None or call.speed is not None:
-                return Preference(call.voice, call.speed)
-        return None
+        """The voice and speed the newest call ended with, if the user had chosen them. A call
+        that starts with a carried-over choice ends with it unless the user picks another, so
+        the newest call's is the one to start with."""
+        if not self._calls or (self._calls[0].voice is None and self._calls[0].speed is None):
+            return None
+        return Preference(self._calls[0].voice, self._calls[0].speed)
 
     # --- What Prism is told --------------------------------------------------------------------
     def block(self, history_chars: int) -> str:

@@ -94,9 +94,11 @@ When `/prism` starts, Prism is told a few lines about earlier work in the projec
 With the session's own history, all of it is capped at about 1,500 tokens, newest first. Prism
 uses it for the gist only, and hands anything else to Claude Code.
 
-The calls are kept in one file per project, readable only by you, in the plugin's data folder:
-`~/.claude/plugins/data/prism-voice-prism-voice/memory/<project path, / as ->.json`. Delete
-the file to forget the calls. To turn memory off, set Memory to off in `/plugin configure
+The calls are kept in one file per project, readable only by you, in the plugin's data folder.
+For `/home/you/myproject` that is
+`~/.claude/plugins/data/prism-voice-prism-voice/memory/-home-you-myproject.json`
+(`prism-voice-inline` instead of `prism-voice-prism-voice` with `--plugin-dir`). Delete the file
+to forget the calls. To turn memory off, set Memory to off in `/plugin configure
 prism-voice@prism-voice`: nothing is read or written, and Prism knows only the call and the
 session, as before.
 
