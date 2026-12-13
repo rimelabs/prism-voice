@@ -408,6 +408,19 @@ test('a permission no hook decided is announced to the bridge', async ($, on) =>
   expect(bridge.of('permission')).toEqual([{ type: 'permission', tool: 'Bash', target: 'rm -rf build' }])
 })
 
+test('a web search names its query, so Prism can say what it searches for', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('classic.PermissionRequest', () => ({}))
+  await startVoice($, clock)
+
+  await $.classic.PermissionRequest({ tool_name: 'WebSearch', tool_input: { query: "what's new in Python 3.14" } })
+  await clock.settle()
+
+  expect(bridge.of('permission')).toEqual([{ type: 'permission', tool: 'WebSearch', target: "what's new in Python 3.14" }])
+})
+
 test('session state goes to the bridge', async ($, on) => {
   engine(on)
   const clock = mock.clock(on)

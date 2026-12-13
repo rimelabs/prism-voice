@@ -427,6 +427,34 @@ async def test_a_permission_prompt_without_a_delegation_is_announced(monkeypatch
                    for note in call.prism.system_notes())
 
 
+@pytest.mark.parametrize("waiting_first", [True, False], ids=["waiting-first", "request-first"])
+async def test_a_permission_prompt_names_its_tool_in_either_order(monkeypatch, tmp_path,
+                                                                  waiting_first):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.desk.on_plugin_event(wire.Typed("delete the logs"))
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None, text="delete the logs"))
+        signals = [wire.SessionState("waiting", "permission prompt"),
+                   wire.Permission(tool="Bash", target="make clean")]
+        for event in signals if waiting_first else reversed(signals):
+            call.desk.on_plugin_event(event)
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        [request] = call.prism.proactive_replies()
+        assert "their OK in the terminal to run make clean." in (
+            request["response"]["prism_instruction"])
+
+
+async def test_a_permission_prompt_whose_tool_never_comes_is_still_announced(monkeypatch,
+                                                                            tmp_path):
+    async with running_call(monkeypatch, tmp_path, permission_pair_s=0.2) as call:
+        call.desk.on_plugin_event(wire.Typed("delete the logs"))
+        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=None, text="delete the logs"))
+        call.desk.on_plugin_event(wire.SessionState("waiting", "permission prompt"))
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        [request] = call.prism.proactive_replies()
+        assert "their OK in the terminal to use a tool." in request["response"]["prism_instruction"]
+        assert call.plugin.of("view")[-1]["work"] == "confirm"
+
+
 @pytest.mark.parametrize("gone", [
     wire.SessionState("busy", None),  # Answered in the terminal.
     wire.TurnEnded(turn="u1", answer="", reason="aborted"),  # Stopped.
