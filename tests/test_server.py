@@ -13,7 +13,7 @@ from rimelabs_sdk.realtime import _client as realtime_client
 
 from prism_voice.call import Desk
 from prism_voice.eventlog import EventLog
-from prism_voice.server import Bridge
+from prism_voice.server import WINDOW_GONE_S, Bridge, WindowSeen
 
 TOKEN = "t0ken"
 
@@ -163,3 +163,44 @@ async def test_mic_frames_reach_prism(monkeypatch, tmp_path):
             while prisms[0].audio_bytes == 0:
                 await asyncio.sleep(0.02)
         await ws.close()
+
+
+def test_a_window_is_open_while_attached_and_for_a_while_after_unless_it_closed():
+    now = [0.0]
+    window = WindowSeen(clock=lambda: now[0])
+    assert not window.open  # Never heard from.
+    window.attached()
+    now[0] = 1000.0
+    assert window.open  # Attached: open however long the call.
+    window.left(closing=False)  # Its connection broke, or the bridge ended the socket.
+    now[0] += WINDOW_GONE_S - 1
+    assert window.open
+    now[0] += 2
+    assert not window.open  # Not heard from since.
+    window.heard()  # A look for a bridge.
+    assert window.open
+    window.attached()
+    window.left(closing=True)  # Its window closed.
+    assert not window.open
+
+
+async def test_the_window_is_open_after_prism_fails_and_after_the_socket_breaks_not_once_it_closes(
+        monkeypatch, tmp_path):
+    async with running_bridge(monkeypatch, tmp_path, refusals=99) as (client, *_):
+        ws = await client.ws_connect(f"/{TOKEN}/ws", headers=origin(client))
+        await messages_until(ws, lambda m: m.get("state") == "closed")  # Prism refused.
+        assert client.bridge.window.open and client.bridge.has_page  # It shows why, and waits.
+
+        ws._response.connection.transport.abort()  # The connection breaks: no close frame.
+        async with asyncio.timeout(WAIT_S):
+            while client.bridge.has_page:
+                await asyncio.sleep(0.02)
+        assert client.bridge.window.open  # It may come back.
+
+        ws = await client.ws_connect(f"/{TOKEN}/ws", headers=origin(client))
+        await messages_until(ws, lambda m: m.get("state") == "closed")
+        await ws.close(code=1001)  # Its window closed, as a browser says it.
+        async with asyncio.timeout(WAIT_S):
+            while client.bridge.has_page:
+                await asyncio.sleep(0.02)
+        assert not client.bridge.window.open

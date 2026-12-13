@@ -157,7 +157,7 @@ class PageService:
         except PortTaken as taken:
             self.log("bridge", "port.busy", port=taken.port, error=str(taken))
             if not key.page_may_wait:
-                self.handover.let_go_of_window_key(page_attached=False)  # The one just made.
+                self.handover.let_go_of_window_key(window_open=False)  # The one just made.
             self.desk.panel.call(wire.Voice.CLOSED, taken.notice)
             return False
         # localhost, not 127.0.0.1: the name a forwarded port is opened under too.
@@ -182,7 +182,7 @@ class PageService:
         its memory record is written before the port goes. The page waits for the next bridge.
         Work Claude Code is doing goes on, and its results wait for this session to have the
         voice again."""
-        self.handover.let_go_of_window_key(page_attached=self.bridge.has_page)
+        self.handover.let_go_of_window_key(window_open=self.bridge.window.open)
         await self.bridge.end_call(MOVED_PAGE_NOTICE)
         self.desk.remember_call()  # Also when no call ran, or it was cut off: nothing else would.
         self.desk.panel.call(wire.Voice.MOVED)
@@ -203,11 +203,17 @@ class PageService:
                 await self.show_window()
 
     async def stop(self) -> None:
-        """The bridge exits: an attached page waits for the next bridge."""
-        if self.handover.holding is Holding.HOLDING:
-            self.handover.let_go_of_window_key(page_attached=self.bridge.has_page)
+        """The bridge exits, however it was asked to: /prism off, the session ended, or the call
+        ended by voice. An open window waits for the next bridge, and a keeper holds the port
+        for it meanwhile."""
+        holding = self.handover.holding is Holding.HOLDING
         self.handover.stop()
         await self.bridge.close()
+        if holding:
+            window_open = self.bridge.window.open
+            self.handover.let_go_of_window_key(window_open)
+            if window_open:
+                await self.handover.pass_to_keeper(self.settings.log_dir)
         await self.handover.release()
 
 

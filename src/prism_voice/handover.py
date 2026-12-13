@@ -20,10 +20,16 @@ sees that call.
 
 One window per machine: every bridge serves the page under the same window key, kept in the same
 folder (mode 600), so a page left open finds whichever bridge holds the port next and takes its
-call, with no new window and no new link. A bridge that lets go of the voice with a page attached
-keeps the key for that page; with none attached it deletes it, so the next bridge knows no window
-waits and opens one at once, under a new key. The key never leaves this user's files, the band
-and the browser: other users on the machine can reach the port but can't read the folder.
+call, with no new window and no new link. A bridge that lets go of the voice while its window is
+open (WindowSeen says) keeps the key for it; otherwise it deletes it, so the next bridge knows no
+window waits and opens one at once, under a new key. The key never leaves this user's files, the
+band and the browser: other users on the machine can reach the port but can't read the folder.
+
+A bridge that exits while its window is open hands its port, still listening, to a keeper
+(keeper.py) instead of freeing it. A forwarded port (VS Code's) goes when nothing listens on it,
+and comes back only seconds after the next bridge listens: the window couldn't reach that bridge
+in time, and the user would get a new link. The keeper holds the port and answers asks as a
+holder would.
 """
 
 from __future__ import annotations
@@ -34,7 +40,10 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
+import subprocess
+import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -53,6 +62,10 @@ NOT_HOLDING_REPLY = {"type": "not holding"}
 HANDOVER_WAIT_S = 15.0
 BIND_TRIES = 20  # Right after a handover the port is free; this covers a slow close.
 BIND_RETRY_S = 0.1
+# An ask can reach a bridge on its way out, before its keeper has taken the socket: ask again.
+ASK_AGAIN_FOR_S = 3.0
+ASK_AGAIN_EVERY_S = 0.1
+KEEPER_START_S = 5.0
 CLOSE_CONNECTIONS_S = 1.0  # By now the call is over; a request still running gets this long.
 
 
@@ -108,6 +121,7 @@ class VoiceHandover:
         self._site: web.TCPSite | None = None
         self._asks: asyncio.Server | None = None
         self._give_up: Callable[[], Awaitable[None]] | None = None
+        self._asks_inode: int | None = None
 
     @property
     def _socket(self) -> Path:
@@ -123,39 +137,51 @@ class VoiceHandover:
 
     # --- Taking the voice --------------------------------------------------------------------
     async def ask_holder(self) -> bool:
-        """Asks the bridge that has the voice, if any, to hand it over; True once it has: its
-        call has ended, its memory is written and its port is free."""
+        """Asks the bridge or keeper that has the voice, if any, to hand it over; True once it
+        has: its call has ended, its memory is written and its port is free."""
         self.holding = Holding.TAKING
         if not self._folder_is_private():
             return False
+        loop = asyncio.get_running_loop()
+        give_up_at = loop.time() + ASK_AGAIN_FOR_S
+        was_exiting = False  # A holder on its way out: its port goes, or to its keeper.
+        while (reply := await self._ask_once()) == NOT_HOLDING_REPLY and loop.time() < give_up_at:
+            was_exiting = True
+            await asyncio.sleep(ASK_AGAIN_EVERY_S)
+        handed = reply == HANDED_OVER_REPLY or (reply is None and was_exiting)
+        if reply is not None or was_exiting:
+            self.log("handover", "asked", handed_over=handed)
+        return handed
+
+    async def _ask_once(self) -> dict | None:
+        """The holder's reply; None when nobody listens on the socket, or the ask failed."""
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_unix_connection(str(self._socket)), 2.0)
         except (OSError, TimeoutError):
-            return False  # Nobody has it, or a bridge that died left its socket behind.
+            return None  # Nobody has it, or a bridge that died left its socket behind.
         try:
             writer.write((json.dumps(ASK) + "\n").encode())
             await writer.drain()
-            line = await asyncio.wait_for(reader.readline(), HANDOVER_WAIT_S)
-            handed = _message(line) == HANDED_OVER_REPLY
+            return _message(await asyncio.wait_for(reader.readline(), HANDOVER_WAIT_S))
         except (OSError, TimeoutError) as error:
             self.log("handover", "ask.failed", error=repr(error))
-            handed = False
+            return None
         finally:
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
-        self.log("handover", "asked", handed_over=handed)
-        return handed
 
     async def hold(self, runner: web.AppRunner, give_up: Callable[[], Awaitable[None]],
-                   after_handover: bool) -> int:
-        """Binds the port and listens for other bridges' asks; the port bound. give_up ends
-        this bridge's call and writes its memory, when another bridge asks for the voice."""
+                   after_handover: bool, listening: socket.socket | None = None) -> int:
+        """Binds the port, or serves on the listening socket a bridge passed on, and listens for
+        other bridges' asks; the port. give_up ends this bridge's call and writes its memory,
+        when another bridge asks for the voice."""
         self._give_up = give_up
         tries = BIND_TRIES if after_handover else 1
         for attempt in range(tries):
-            site = web.TCPSite(runner, "127.0.0.1", self.port)
+            site = (web.SockSite(runner, listening) if listening is not None
+                    else web.TCPSite(runner, "127.0.0.1", self.port))
             try:
                 await site.start()
                 break
@@ -179,6 +205,7 @@ class VoiceHandover:
             self._socket.unlink()  # The last holder's, or one a dead bridge left.
         self._asks = await asyncio.start_unix_server(self._answer, path=str(self._socket))
         os.chmod(self._socket, 0o600)
+        self._asks_inode = os.stat(self._socket).st_ino
 
     # --- The window key ----------------------------------------------------------------------
     def window_key(self) -> WindowKey:
@@ -195,13 +222,16 @@ class VoiceHandover:
             self.log("handover", "window_key.unsaved", error=type(error).__name__)
         return WindowKey(key, page_may_wait=False)
 
-    def let_go_of_window_key(self, page_attached: bool) -> None:
-        """As this bridge lets go of the voice: an attached page keeps the key, to find the next
+    def let_go_of_window_key(self, window_open: bool) -> None:
+        """As this bridge lets go of the voice: an open window keeps the key, to find the next
         bridge; with none, the key goes, so the next bridge opens a window at once."""
-        if page_attached:
+        if window_open:
             return
         with contextlib.suppress(FileNotFoundError):
             self._window_key_file.unlink()
+
+    def saved_window_key(self) -> str | None:
+        return self._read_window_key() if self._folder_is_private() else None
 
     def _read_window_key(self) -> str | None:
         """The saved key, if the file is this user's own, private, and holds a key."""
@@ -261,9 +291,46 @@ class VoiceHandover:
         finally:
             writer.close()
 
+    @property
+    def asks_reach_here(self) -> bool:
+        """Whether the socket in the folder is still this one's: its folder could be gone."""
+        try:
+            return os.stat(self._socket).st_ino == self._asks_inode
+        except OSError:
+            return False
+
     def stop(self) -> None:
         """The bridge is exiting: no new page attaches while the port goes."""
         self.holding = Holding.STOPPING
+
+    async def pass_to_keeper(self, log_dir: Path) -> bool:
+        """Hands the listening port to a keeper process of its own, which outlives this bridge
+        and takes over the asks; True once it has. Call before release()."""
+        if self._site is None or not self._folder_is_private():
+            return False
+        listening = self._site._server.sockets[0]  # The socket itself: no moment unbound.
+        port = listening.getsockname()[1]
+        try:
+            # Its own session: it outlives this bridge and the Claude Code session around it.
+            keeper = subprocess.Popen(
+                [sys.executable, "-m", "prism_voice.keeper", str(listening.fileno()), str(port),
+                 str(self.folder), str(log_dir)],
+                pass_fds=(listening.fileno(),), start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            self.log("handover", "keeper.failed", error=repr(error))
+            return False
+        try:
+            line = await asyncio.wait_for(asyncio.to_thread(keeper.stdout.readline),
+                                          KEEPER_START_S)
+        except TimeoutError:
+            line = b""
+        kept = line.strip() == b"keeping"
+        if not kept:
+            keeper.kill()
+        keeper.stdout.close()
+        self.log("handover", "keeper", started=kept, pid=keeper.pid)
+        return kept
 
     async def release(self) -> None:
         """Frees the port, closes the connections browsers keep open to it, and stops listening

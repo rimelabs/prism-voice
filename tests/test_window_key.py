@@ -27,14 +27,14 @@ def test_the_first_bridge_makes_a_key_only_this_user_can_read(own_handover_folde
 
 def test_the_next_bridge_serves_the_same_key_and_may_wait_for_its_window(own_handover_folder):
     first = handover(own_handover_folder).window_key()
-    handover(own_handover_folder).let_go_of_window_key(page_attached=True)
+    handover(own_handover_folder).let_go_of_window_key(window_open=True)
     second = handover(own_handover_folder).window_key()
     assert second.value == first.value and second.page_may_wait
 
 
-def test_letting_go_with_no_page_attached_makes_the_next_key_new(own_handover_folder):
+def test_letting_go_with_no_window_open_makes_the_next_key_new(own_handover_folder):
     first = handover(own_handover_folder).window_key()
-    handover(own_handover_folder).let_go_of_window_key(page_attached=False)
+    handover(own_handover_folder).let_go_of_window_key(window_open=False)
     assert not (own_handover_folder / WINDOW_KEY_NAME).exists()
     second = handover(own_handover_folder).window_key()
     assert second.value != first.value and not second.page_may_wait

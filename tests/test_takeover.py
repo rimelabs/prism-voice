@@ -18,7 +18,9 @@ import sys
 from pathlib import Path
 
 import aiohttp
+import pytest
 from fakes import WAIT_S, FakePrism
+from forwarding import DROP_S, VSCodeLikeForward
 from test_main import ROOT, fake_prism_server
 
 from prism_voice.__main__ import PAGE_WAIT_S
@@ -415,4 +417,89 @@ async def test_with_no_window_left_open_the_next_session_opens_one_at_once(tmp_p
         await a.stop()
         if b is not None:
             await b.stop()
+        await runner.cleanup()
+
+
+
+
+async def hang_up_by_voice(prism: FakePrism, call_id: str) -> None:
+    """The user says goodbye: Prism calls end_call, then says its goodbye."""
+    prism.tool_call(f"resp_{call_id}", call_id, "end_call", {})
+    output = await prism.tool_output_for(call_id)
+    prism.end_response(f"resp_{call_id}")  # Its continuation is the goodbye.
+    return output
+
+
+async def ends_how(how: str, session: Session, prism: FakePrism, page) -> None:
+    """The call ends, and the bridge exits, as the user asked."""
+    if how == "/prism off just as the window's connection broke":
+        page._response.connection.transport.abort()  # No close frame: the window is still open.
+        await asyncio.sleep(0.3)
+        session.child.stdin.close()
+        async with asyncio.timeout(WAIT_S):
+            assert await session.child.wait() == 0
+        return
+    if how == "/prism off":  # Or the session ended: the plugin closes the bridge's stdin.
+        session.child.stdin.close()
+    else:
+        if how == "by voice while Claude Code works":
+            await voice_task(session, prism, A_REQUEST, "call_1")
+            assert "Not ended" in json.dumps(await hang_up_by_voice(prism, "tool_0"))
+        await hang_up_by_voice(prism, "tool_1")
+    seen = await page_statuses_until_closed(page)  # The bridge exits, and its socket.
+    if how != "/prism off":
+        assert [m for m in seen if m["type"] == "status"][-1]["state"] == "ended"
+    async with asyncio.timeout(WAIT_S):
+        assert await session.child.wait() == 0
+
+
+@pytest.mark.parametrize("how, next_session", [
+    ("by voice", "the same session"), ("by voice", "another session"),
+    ("by voice while Claude Code works", "the same session"),
+    ("/prism off", "the same session"), ("/prism off", "another session"),
+    ("/prism off just as the window's connection broke", "another session")])
+async def test_after_the_call_ends_the_window_waits_and_takes_the_next_call(
+        tmp_path, how, next_session):
+    """On a remote machine, through a port forward like VS Code's, which goes when nothing listens
+    on the port for a while: the window the call ended in takes the next /prism's call."""
+    prisms: list[FakePrism] = []
+    runner, prism_url = await fake_prism_server(prisms)
+    port = free_port()
+    on_path, record = desktop(tmp_path)
+    forward = VSCodeLikeForward(port)
+    await forward.start()
+    sessions = []
+    try:
+        a = await Session.start(tmp_path, "a", prism_url, port, "/work/calc", A_HISTORY, on_path)
+        sessions.append(a)
+        served = (await a.view_until("waiting for page"))["page"]
+        assert await until_windows(record, 1) == [served]
+        url = forward.url(served)  # The browser is on the user's own machine.
+        async with aiohttp.ClientSession() as http:
+            page = await page_rejoins(http, url)
+            await ends_how(how, a, await connected(prisms, 1), page)
+            await asyncio.sleep(DROP_S + 1.0)  # The user takes a few seconds.
+
+            # /prism again: a new bridge, for this session or another one.
+            if next_session == "the same session":
+                project, history = "/work/calc", A_HISTORY
+            else:
+                project, history = "/work/notes", B_HISTORY
+            again = await Session.start(tmp_path, "again", prism_url, port, project, history,
+                                        on_path)
+            sessions.append(again)
+            page = await page_rejoins(http, url)
+            prism = await connected(prisms, 2)
+            await again.view_until("listening")
+            assert history in everything_told(prism)
+            await asyncio.sleep(0.3)  # A window opened late would show by now.
+            assert windows_opened(record) == [served]  # No new window,
+            assert {c["page"] for c in again.commands
+                    if c["type"] == "view" and c["page"]} <= {served}  # nor a new link.
+            assert forward.drops == 0  # The port listened all along.
+            await page.close()
+    finally:
+        for session in sessions:
+            await session.stop()
+        await forward.stop()
         await runner.cleanup()

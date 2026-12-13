@@ -121,8 +121,8 @@ the voice from the first, even an idle one, so a session you forgot about never 
 `/prism` in the first session takes the voice back the same way. A port held by another
 program still fails with a message that says so.
 
-The window outlives the sessions. After `/prism off`, or when a session ends, it frees the mic
-and says "Voice is off"; `/prism` in any session talks through it again. Only when no window is
+The window outlives the sessions. After `/prism off`, a goodbye by voice, or when a session
+ends, it frees the mic and says "Voice is off"; `/prism` in any session talks through it again. Only when no window is
 open does `/prism` open one (or show its link). A second window on the same link says another
 window has the call, and stays out.
 
@@ -206,10 +206,18 @@ HOLDING ──/prism off, the session ended, or the call ended by voice──►
 
 The page's key is in the same folder (`window.key`, mode 600), so every bridge serves the page
 at the same link and other users on the machine can't read it. A bridge that lets go of the
-voice with a window attached keeps the key, and the next bridge waits up to 2 seconds for that
-window before it opens one. With no window attached it deletes the key: the next bridge opens a
-window at once, under a new key. As it lets go, a bridge also closes the connections browsers
-keep open to the port, so a page's next request reaches the next bridge.
+voice while its window is open keeps the key, and the next bridge waits up to 2 seconds for that
+window before it opens one. The window counts as open while a page is attached, and for 90
+seconds after it was last heard from, unless it closed. With no window open the bridge deletes
+the key: the next bridge opens a window at once, under a new key. As it lets go, a bridge also
+closes the connections browsers keep open to the port, so a page's next request reaches the
+next bridge.
+
+A bridge that exits while its window is open doesn't free the port: it hands the listening
+socket to a keeper, a small process of its own. A forwarded port (VS Code's) goes when nothing
+listens on it, and comes back only seconds after the next bridge listens, too late for the
+window. The keeper tells the window to keep waiting, and steps aside when a bridge asks for the
+voice. When the window stops asking for 90 seconds, it deletes the key and exits.
 
 The page never reloads, so one Start click lasts. Its own state:
 

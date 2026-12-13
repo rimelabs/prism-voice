@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,13 @@ SEND_QUEUE = 2000  # Messages for the page; past it the page is too slow and is 
 LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]"}
 ANOTHER_WINDOW = "Another voice window has the call. You can close this one."
 LETTING_GO = "The voice is moving between sessions. Try again in a moment."
+NO_STORE = {"Cache-Control": "no-store"}
+# A waiting window looks for a bridge every half second; hidden, a browser may slow its timers to
+# once a minute. Not heard from for this long, it was closed, or can't reach the port any more.
+WINDOW_GONE_S = 90.0
+# How a page's socket ends when its window closes or reloads. A connection that broke (a port
+# forward that went, a laptop asleep) ends with neither: its window may still be open.
+WINDOW_CLOSING = {1000, 1001}
 
 
 def _host_name(host: str) -> str:
@@ -55,12 +63,68 @@ async def loopback_only(request: web.Request, handler):
     return await handler(request)
 
 
+def letting_go() -> web.HTTPServiceUnavailable:
+    """The answer while no bridge here holds the voice: the page asks again. It closes the
+    connection: a browser would otherwise keep asking this process after the next one has the
+    port."""
+    answer = web.HTTPServiceUnavailable(text=LETTING_GO, headers=NO_STORE)
+    answer.force_close()
+    return answer
+
+
+def check_key(request: web.Request, key: str) -> None:
+    if not hmac.compare_digest(request.match_info["key"].encode(), key.encode()):
+        raise web.HTTPNotFound()
+
+
+def page_file() -> web.FileResponse:
+    return web.FileResponse(WEB / "index.html", headers=NO_STORE)
+
+
+def web_file(request: web.Request) -> web.FileResponse:
+    name = request.match_info["name"]
+    if name not in FILES:
+        raise web.HTTPNotFound()
+    return web.FileResponse(WEB / name, headers={"Content-Type": FILES[name], **NO_STORE})
+
+
+class WindowSeen:
+    """Whether the voice window is open, as far as this process can tell. The one answer to
+    whether a bridge letting go of the voice keeps the window's key and port for it.
+
+    Open while a page is attached, and for WINDOW_GONE_S after the window was last heard from
+    (it attached, left, or looked for a bridge), unless it said it was closing."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self._clock = clock
+        self._attached = False
+        self._heard_at: float | None = None
+
+    def heard(self) -> None:
+        self._heard_at = self._clock()
+
+    def attached(self) -> None:
+        self._attached = True
+        self.heard()
+
+    def left(self, closing: bool) -> None:
+        """The attached page's socket ended; closing, if its window closed or reloaded."""
+        self._attached = False
+        self._heard_at = None if closing else self._clock()
+
+    @property
+    def open(self) -> bool:
+        return self._attached or (self._heard_at is not None
+                                  and self._clock() - self._heard_at < WINDOW_GONE_S)
+
+
 class WebPage:
     """The page as VoiceCall sees it: show() queues JSON for it, read() takes mic and controls."""
 
     def __init__(self, ws: web.WebSocketResponse):
         self.ws = ws
         self._out: asyncio.Queue[dict[str, Any]] = asyncio.Queue(SEND_QUEUE)
+        self.window_closing = False  # The page ended its socket as its window closed.
 
     def show(self, message: dict[str, Any]) -> None:
         with contextlib.suppress(asyncio.QueueFull):
@@ -77,6 +141,10 @@ class WebPage:
                     if isinstance(message, dict):
                         return message
                 continue
+            # The page's own close. When the bridge closes first, aiohttp hands a reader
+            # CLOSING instead, and takes the page's answer itself.
+            if received.type is WSMsgType.CLOSE:
+                self.window_closing = received.data in WINDOW_CLOSING
             return None
 
     async def pump(self) -> None:
@@ -116,6 +184,7 @@ class Bridge:
         self._call: asyncio.Task[None] | None = None  # The attached page's call, if one runs.
         self._call_again = asyncio.Event()  # /prism asked for a new call on the page.
         self._rime: Rime | None = None
+        self.window = WindowSeen()
 
     def app(self) -> web.Application:
         app = web.Application(middlewares=[loopback_only])
@@ -134,37 +203,22 @@ class Bridge:
                 await self._page_attached.wait()
         return self.has_page
 
-    def _letting_go(self) -> web.HTTPServiceUnavailable:
-        """The answer while this bridge doesn't hold the voice. It closes the connection: a
-        browser would otherwise keep asking this bridge over it after the port is the next one's."""
-        answer = web.HTTPServiceUnavailable(text=LETTING_GO, headers={"Cache-Control": "no-store"})
-        answer.force_close()
-        return answer
-
-    def _known_key(self, request: web.Request) -> None:
-        if not hmac.compare_digest(request.match_info["key"].encode(), self.window_key.encode()):
-            raise web.HTTPNotFound()
-
     async def _page_file(self, request: web.Request) -> web.StreamResponse:
-        self._known_key(request)
+        check_key(request, self.window_key)
         if not self._serves_pages():
-            raise self._letting_go()
-        return web.FileResponse(WEB / "index.html", headers={"Cache-Control": "no-store"})
+            raise letting_go()
+        return page_file()
 
     async def _file(self, request: web.Request) -> web.StreamResponse:
-        self._known_key(request)
-        name = request.match_info["name"]
-        if name not in FILES:
-            raise web.HTTPNotFound()
-        return web.FileResponse(WEB / name, headers={"Content-Type": FILES[name],
-                                                     "Cache-Control": "no-store"})
+        check_key(request, self.window_key)
+        return web_file(request)
 
     async def _socket(self, request: web.Request) -> web.StreamResponse:
-        self._known_key(request)
+        check_key(request, self.window_key)
         if "Origin" not in request.headers:
             raise web.HTTPForbidden(text="This socket serves only its own page.")
         if not self._serves_pages():
-            raise self._letting_go()
+            raise letting_go()
         ws = web.WebSocketResponse(max_msg_size=1 << 20)
         await ws.prepare(request)
         page = WebPage(ws)
@@ -175,18 +229,21 @@ class Bridge:
                 return ws
             self._page = page
             self._page_attached.set()
+            self.window.attached()
             self.log("bridge", "page.attached")
             await self._calls_on(page)
         finally:
             if self._page is page:
                 self._page = None
                 self._page_attached.clear()
+                self.window.left(closing=page.window_closing)
+                self.log("bridge", "page.left", window_closing=page.window_closing)
             if not ws.closed:
                 await page.flush(1.0)
             pump.cancel()
             with contextlib.suppress(BaseException):
                 await pump
-            await ws.close()
+            await page.ws.close()
         return ws
 
     async def _calls_on(self, page: WebPage) -> None:
