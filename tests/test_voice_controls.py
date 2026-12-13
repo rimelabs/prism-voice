@@ -95,6 +95,19 @@ async def test_set_voice_changes_the_voice_and_speed_from_the_next_reply(monkeyp
                           "in the new voice.")
 
 
+async def test_the_voice_it_already_speaks_in_changes_nothing_and_prism_is_told_to_pick_another(
+        monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.prism.tool_call("resp_1", "tool_1", "set_voice", {"voice": "lyra", "speed": 1.1})
+        await call.prism.tool_output_for("tool_1")
+        updates = len(call.prism.sent_of("session.update"))
+        call.prism.tool_call("resp_2", "tool_2", "set_voice", {"voice": "Lyra", "speed": 1.1})
+        output = (await call.prism.tool_output_for("tool_2"))["item"]["output"]
+        assert output == ("Nothing changed: you already speak as lyra at speed 1.1. For a "
+                          "different voice, call set_voice again with another one from its list.")
+        assert len(call.prism.sent_of("session.update")) == updates
+
+
 async def test_the_band_stops_tipping_what_the_user_has_done(monkeypatch, tmp_path):
     clock = Clock()
     async with running_call(monkeypatch, tmp_path, clock=clock) as call:

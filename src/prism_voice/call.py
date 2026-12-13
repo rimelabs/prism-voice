@@ -918,6 +918,12 @@ class VoiceCall:
             return "Nothing changed: no voice or speed was given."
         if session is None:
             return "Nothing changed: Prism is reconnecting."
+        now = session.info
+        if voice in (None, now.voice) and speed in (None, now.speed):
+            # Asked for "a different voice", Prism picks from a few favourites; with one of them
+            # carried over from an earlier call, it may pick the voice it already speaks in.
+            return (f"Nothing changed: you already speak as {now.voice} at speed {now.speed}. "
+                    "For a different voice, call set_voice again with another one from its list.")
         try:
             info = await session.update(voice=voice, speed=speed)
         except r.RimeRealtimeError as error:
