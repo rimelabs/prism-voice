@@ -8,6 +8,9 @@ import socket
 import aiohttp
 import pytest
 from fakes import WAIT_S
+from forwarding import VSCodeLikeForward
+from test_main import fake_prism_server
+from test_takeover import A_HISTORY, Session, connected, desktop, page_rejoins, windows_opened
 
 import prism_voice.server as server
 from prism_voice.handover import WINDOW_KEY_NAME, VoiceHandover
@@ -31,6 +34,9 @@ def port_is_free(port: int) -> bool:
 async def keeper(own_handover_folder):
     """A keeper on a listening socket a bridge passed on: its task, the port and the page URL."""
     listening = socket.socket()
+    # As the bridge's own listening socket, which asyncio binds: else the connections the keeper
+    # accepted would keep the next bridge from binding the port while they close.
+    listening.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listening.bind(("127.0.0.1", 0))
     listening.listen()
     port = listening.getsockname()[1]
@@ -79,6 +85,42 @@ async def test_once_the_window_stops_looking_the_key_and_the_port_go(
     assert not (own_handover_folder / WINDOW_KEY_NAME).exists()
     assert port_is_free(port)
     assert not (own_handover_folder / "voice.sock").exists()
+
+
+async def test_a_window_that_looks_long_after_the_goodbye_takes_the_next_call(
+        keeper, own_handover_folder, tmp_path, monkeypatch):
+    """The user says goodbye, leaves the window open and types /prism minutes later. Through a
+    forward like VS Code's: the window looked all along, so it has the port and its key, and the
+    next bridge's call joins it."""
+    monkeypatch.setattr(server, "WINDOW_GONE_S", 0.5)
+    task, port, served = keeper
+    prisms = []
+    runner, prism_url = await fake_prism_server(prisms)
+    on_path, record = desktop(tmp_path)
+    forward = VSCodeLikeForward(port)
+    await forward.start()
+    again = None
+    try:
+        async with aiohttp.ClientSession() as http:
+            looking = asyncio.create_task(page_rejoins(http, forward.url(served)))
+            await asyncio.sleep(5 * server.WINDOW_GONE_S)
+            assert not task.done() and not looking.done()  # The keeper and the window wait,
+            assert (own_handover_folder / WINDOW_KEY_NAME).exists()  # with the window's key.
+            again = await Session.start(tmp_path, "again", prism_url, port, "/work/calc",
+                                        A_HISTORY, on_path)
+            page = await looking
+            await connected(prisms, 1)
+            await again.view_until("listening")
+            assert windows_opened(record) == []  # No new window,
+            assert {c["page"] for c in again.commands
+                    if c["type"] == "view" and c["page"]} <= {served}  # nor a new link.
+            assert forward.drops == 0  # The port listened all along.
+            await page.close()
+    finally:
+        if again is not None:
+            await again.stop()
+        await forward.stop()
+        await runner.cleanup()
 
 
 async def test_an_ask_that_reaches_a_bridge_on_its_way_out_is_asked_again(own_handover_folder):
