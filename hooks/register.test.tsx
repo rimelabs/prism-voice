@@ -226,7 +226,7 @@ test('a submit line becomes the user\'s prompt, and its turn is named for the ta
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   await startVoice($, clock)
 
-  bridge.say({ type: 'submit', task: 't1', text: 'Fix the failing test' })
+  bridge.say({ type: 'submit', task: 't1', text: 'Fix the failing test', request: 'fix the failing test' })
   const prompt = await submitted.promise
   expect(prompt.text).toBe('Fix the failing test')
   expect(prompt.origin).toEqual({ kind: 'plugin', name: 'prism-voice', asUser: true })
@@ -528,6 +528,103 @@ test('a bridge that exits on its own says why, in the band and the transcript, a
   await prism($)
   await clock.settle()
   expect(bridge.opened.length).toBe(2)
+})
+
+const VOICE_PROMPT = 'By voice. User: read the word in color.txt'
+const VOICE_REQUEST = 'read the word in color.txt'
+
+/** A voice request the bridge submits, and the turn that runs it starting. */
+async function voiceTurnStarts($: Engine, clock: MockClock, bridge: ReturnType<typeof fakeBridge>, turnId: string) {
+  bridge.say({ type: 'submit', task: 't1', text: VOICE_PROMPT, request: VOICE_REQUEST })
+  await clock.settle()
+  await $.turn.start({ text: VOICE_PROMPT, turnId })
+  await clock.settle()
+}
+
+/** The lines the plugin sent the bridge from `from` on, turn events only. */
+function turnLines(bridge: ReturnType<typeof fakeBridge>, from: number): Line[] {
+  return bridge.received.slice(from).filter(line => String(line.type).startsWith('turn.'))
+}
+
+test('a voice result that comes while voice is off goes to the next bridge, once', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('prompt.submit', (_, e) => ({ text: e.text, origin: e.origin }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  await startVoice($, clock)
+  await voiceTurnStarts($, clock, bridge, 'turn-1')
+
+  bridge.say(view({ voice: 'closed', notice: 'You ended the call.' }))
+  bridge.exit(0) // A goodbye by voice: the bridge exits while Claude Code works on.
+  await clock.settle()
+  await $.turn.complete({ answer: 'The word is turquoise.', durationMs: 9, isAborted: false, turnId: 'turn-1', reason: 'answer' })
+  await clock.settle()
+
+  let from = bridge.received.length
+  await prism($)
+  await clock.settle()
+  expect(bridge.opened.length).toBe(2)
+  expect(turnLines(bridge, from)).toEqual([
+    { type: 'turn.from_earlier_call', turn: 'turn-1', request: VOICE_REQUEST },
+    { type: 'turn.ended', turn: 'turn-1', answer: 'The word is turquoise.', reason: 'answer' },
+  ])
+
+  // The new bridge has it now: the one after that is not told again.
+  await prism($, 'off')
+  await bridge.closed
+  from = bridge.received.length
+  await prism($)
+  await clock.settle()
+  expect(turnLines(bridge, from)).toEqual([])
+})
+
+test('a voice request still running when voice went off is the next bridge\'s to hear end', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('prompt.submit', (_, e) => ({ text: e.text, origin: e.origin }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  await startVoice($, clock)
+  await voiceTurnStarts($, clock, bridge, 'turn-1')
+  await prism($, 'off')
+  await bridge.closed
+
+  const from = bridge.received.length
+  await prism($)
+  await clock.settle()
+  await $.turn.complete({ answer: 'The word is turquoise.', durationMs: 9, isAborted: false, turnId: 'turn-1', reason: 'answer' })
+  await clock.settle()
+  expect(turnLines(bridge, from)).toEqual([
+    { type: 'turn.from_earlier_call', turn: 'turn-1', request: VOICE_REQUEST },
+    { type: 'turn.ended', turn: 'turn-1', answer: 'The word is turquoise.', reason: 'answer' },
+  ])
+})
+
+test('a result the bridge heard before the call ended, or a typed request\'s, is not told to the next bridge', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  const bridge = fakeBridge(on)
+  on('prompt.submit', (_, e) => ({ text: e.text, origin: e.origin }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  await startVoice($, clock)
+  await voiceTurnStarts($, clock, bridge, 'turn-1')
+  await $.turn.complete({ answer: 'The word is turquoise.', durationMs: 9, isAborted: false, turnId: 'turn-1', reason: 'answer' })
+  await $.turn.start({ text: 'rename foo to bar', turnId: 'turn-2' })
+  await clock.settle()
+  await prism($, 'off')
+  await bridge.closed
+  await $.turn.complete({ answer: 'Renamed.', durationMs: 9, isAborted: false, turnId: 'turn-2', reason: 'answer' })
+  await clock.settle()
+
+  const from = bridge.received.length
+  await prism($)
+  await clock.settle()
+  expect(bridge.opened.length).toBe(2)
+  expect(turnLines(bridge, from)).toEqual([])
 })
 
 test('/prism again while it runs asks the bridge to show its window', async ($, on) => {

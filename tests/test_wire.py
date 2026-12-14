@@ -22,6 +22,11 @@ def test_turn_started_with_and_without_a_task():
     assert typed == wire.TurnStarted(turn="u2", task=None, text="ls")
 
 
+def test_a_turn_from_an_earlier_call_names_its_request():
+    line = '{"type":"turn.from_earlier_call","turn":"u1","request":"add divide"}'
+    assert wire.parse_event(line) == wire.TurnFromEarlierCall(turn="u1", request="add divide")
+
+
 def test_turn_step_carries_its_tools():
     line = ('{"type":"turn.step","turn":"u1","text":"Running the tests.",'
             '"tools":[{"name":"Bash","target":"npm test"},{"name":"Read","target":"src/a.ts"}]}')
@@ -65,6 +70,7 @@ def test_the_sessions_history():
     '{"type":"turn.begun","turn":"u1"}',          # an unknown type
     '{"type":"history","messages":[{"role":"tool","text":"x"}]}',  # an unknown role
     '{"type":"turn.ended","turn":"u1"}',          # a missing field
+    '{"type":"turn.from_earlier_call","turn":"u1"}',  # a turn from before, with no request
     '{"type":"turn.ended","turn":"u1","answer":"x","reason":"later"}',  # an unknown reason
     '{"type":"typed","text":5}',                   # a field of the wrong type
     '{"type":"mute","muted":"yes"}',               # mute takes a boolean
@@ -82,7 +88,7 @@ def test_commands_are_one_line_each():
                      reach=wire.Reach.REMOTE, notice="", tip='say "another voice"')
     lines = [
         wire.encode(view),
-        wire.encode(wire.Submit(task="t1", text="fix it\nand test it")),
+        wire.encode(wire.Submit(task="t1", text="fix it\nand test it", request="fix it")),
         wire.encode(wire.Abort(turn="u1", note_for_next_prompt="The user stopped it.")),
     ]
     assert all("\n" not in line for line in lines)
@@ -90,6 +96,6 @@ def test_commands_are_one_line_each():
         {"type": "view", "voice": "listening", "muted": False, "work": "working",
          "task": "fix the test", "page": "http://localhost:8790/abc/", "reach": "remote",
          "notice": "", "tip": 'say "another voice"'},
-        {"type": "submit", "task": "t1", "text": "fix it\nand test it"},
+        {"type": "submit", "task": "t1", "text": "fix it\nand test it", "request": "fix it"},
         {"type": "abort", "turn": "u1", "note_for_next_prompt": "The user stopped it."},
     ]

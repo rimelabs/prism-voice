@@ -24,6 +24,7 @@ from forwarding import DROP_S, VSCodeLikeForward
 from test_main import ROOT, fake_prism_server
 
 from prism_voice.__main__ import PAGE_WAIT_S
+from prism_voice.instructions import RESULT_INSTRUCTION
 
 A_HISTORY = "A's own typed prompt: rename the parser module"
 B_HISTORY = "B's own typed prompt: write the release notes"
@@ -502,4 +503,50 @@ async def test_after_the_call_ends_the_window_waits_and_takes_the_next_call(
         for session in sessions:
             await session.stop()
         await forward.stop()
+        await runner.cleanup()
+
+
+async def test_a_result_that_came_while_voice_was_off_is_said_when_the_session_has_it_again(
+        tmp_path):
+    """A goodbye by voice while Claude Code works; the result comes while voice is off; /prism in
+    the same session. The plugin tells the new bridge of the turn and how it ended, and the new
+    call says the result right after its greeting, once."""
+    prisms: list[FakePrism] = []
+    runner, prism_url = await fake_prism_server(prisms)
+    port = free_port()
+    a = await Session.start(tmp_path, "a", prism_url, port, "/work/calc", A_HISTORY)
+    again = None
+    try:
+        url = (await a.view_until("waiting for page"))["page"]
+        async with aiohttp.ClientSession() as http:
+            page = await open_page(http, url)
+            await ends_how("by voice while Claude Code works", a, await connected(prisms, 1), page)
+
+            again = await Session.start(tmp_path, "again", prism_url, port, "/work/calc",
+                                        A_HISTORY)
+            await again.send({"type": "turn.from_earlier_call", "turn": "turn_call_1",
+                              "request": A_REQUEST})
+            await again.send({"type": "turn.ended", "turn": "turn_call_1", "answer": A_RESULT,
+                              "reason": "answer"})
+            page = await page_rejoins(http, url)
+            await page.send_json({"type": "can_play"})
+            prism = await connected(prisms, 2)
+            with contextlib.suppress(TimeoutError):
+                await prism.until(lambda: len(prism.proactive_replies()) >= 2, timeout=5)
+            await asyncio.sleep(1.5)  # A second read-out would be asked for by now.
+            asked = [r["response"]["prism_instruction"] for r in prism.proactive_replies()]
+            assert asked[0].startswith("Greet the user")
+            assert asked[1:] == [RESULT_INSTRUCTION]
+            # Told as a result to say, once; the recap before the greeting has it as said.
+            result_note = f'Claude Code finished "{A_REQUEST}": {A_RESULT}'
+            assert prism.system_notes().count(result_note) == 1
+            assert again.view["work"] == "idle"
+            # The plugin names the turn to the next bridge with the request's words.
+            [submit] = [c for c in a.commands if c["type"] == "submit"]
+            assert submit.get("request") == A_REQUEST
+            await page.close()
+    finally:
+        await a.stop()
+        if again is not None:
+            await again.stop()
         await runner.cleanup()

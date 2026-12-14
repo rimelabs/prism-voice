@@ -254,6 +254,8 @@ class Desk:
             task = self.board.turn_started(event)
             if task is not None and task.state is TaskState.DROPPED:
                 self.plugin.send(wire.Abort(turn=event.turn))
+        elif isinstance(event, wire.TurnFromEarlierCall):
+            self._owe_earlier_result(event)
         elif isinstance(event, wire.TurnStep):
             self.board.turn_step(event)
         elif isinstance(event, wire.TurnEnded):
@@ -273,6 +275,13 @@ class Desk:
         elif isinstance(event, wire.Stop):
             self.stop(StoppedBy.BAND)
         self.panel.work_from(self.board)
+
+    def _owe_earlier_result(self, event: wire.TurnFromEarlierCall) -> None:
+        """A voice request an earlier call in this session handed to Claude Code, and that call
+        ended before the result came. The result is this call's to say: announced when it comes,
+        or at once if it came while voice was off, like a result Prism gave up waiting for."""
+        request = self._queue(event.request, Delivery.ANNOUNCE)
+        self.board.turn_started(wire.TurnStarted(event.turn, request.task.id, event.request))
 
     def _finished(self, task: Task) -> None:
         if task.origin is Origin.TYPED:
@@ -415,7 +424,8 @@ class Desk:
             self.board.add_to_request(request.task, more.user_words,
                                       said.prompt(offered, handed_over))
             self.log("desk", "follow_on", task=request.task.id, text=more.user_words)
-        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text()))
+        self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text(),
+                                     request=request.task.request))
 
     def on_delegation_done(self, delegation_id: str, status: str) -> None:
         if status != "failed":

@@ -50,6 +50,16 @@ class ToolUse:
 
 
 @dataclass(frozen=True)
+class TurnFromEarlierCall:
+    """A turn that runs a voice request an earlier call in this session handed to Claude Code,
+    and that call ended first (a goodbye by voice, or /prism off). Sent as the bridge starts,
+    ahead of the turn's turn.ended if it ended meanwhile: the user is still owed its result."""
+
+    turn: str
+    request: str  # The user's words, as that call's submit named the request.
+
+
+@dataclass(frozen=True)
 class TurnStep:
     """One model response inside a turn: its visible text and the tools it called."""
 
@@ -118,8 +128,8 @@ class Stop:
     """The band's Stop button: stop what Claude Code is doing."""
 
 
-PluginEvent = (Typed | TurnStarted | TurnStep | TurnEnded | Suggested | SessionHistory
-               | Permission | SessionState | OpenWindow | Mute | Stop)
+PluginEvent = (Typed | TurnStarted | TurnFromEarlierCall | TurnStep | TurnEnded | Suggested
+               | SessionHistory | Permission | SessionState | OpenWindow | Mute | Stop)
 
 
 def _past_messages(event: dict[str, Any]) -> tuple[PastMessage, ...]:
@@ -186,6 +196,8 @@ def parse_event(line: str) -> PluginEvent:
         return Typed(_text(event, "text"))
     if kind == "turn.started":
         return TurnStarted(_text(event, "turn"), _optional_text(event, "task"), _text(event, "text"))
+    if kind == "turn.from_earlier_call":
+        return TurnFromEarlierCall(_text(event, "turn"), _text(event, "request"))
     if kind == "turn.step":
         return TurnStep(_text(event, "turn"), _text(event, "text"), _tools(event))
     if kind == "turn.ended":
@@ -256,10 +268,13 @@ class View:
 
 @dataclass(frozen=True)
 class Submit:
-    """Submit text as the user's own prompt, for voice task `task`."""
+    """Submit text as the user's own prompt, for voice task `task`. `request` is the user's
+    words, which name the task: the plugin keeps them for the next bridge if this one's call
+    ends before the turn does."""
 
     task: str
     text: str
+    request: str
 
 
 @dataclass(frozen=True)

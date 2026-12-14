@@ -14,6 +14,7 @@ import type { PrismVoiceBand } from '../types'
 type SessionEvent =
   | { type: 'typed'; text: string }
   | { type: 'turn.started'; turn: string; task: string | null; text: string }
+  | { type: 'turn.from_earlier_call'; turn: string; request: string }
   | { type: 'turn.step'; turn: string; text: string; tools: { name: string; target: string }[] }
   | { type: 'turn.ended'; turn: string; answer: string; reason: string }
   | { type: 'suggested'; text: string }
@@ -27,11 +28,14 @@ type SessionEvent =
 /** What the bridge asks of the session. */
 type BridgeCommand =
   | ({ type: 'view' } & Omit<PrismVoiceBand, 'voice'> & { voice: Exclude<PrismVoiceBand['voice'], 'stopped'> })
-  | { type: 'submit'; task: string; text: string }
+  | { type: 'submit'; task: string; text: string; request: string }
   | { type: 'abort'; turn: string; note_for_next_prompt: string }
 
 /** A voice task's prompt, submitted and waiting for the turn that runs it. */
-type VoicePrompt = { task: string; text: string }
+type VoicePrompt = { task: string; text: string; request: string }
+
+/** A voice request's turn: the user's words that name it, and how it ended, once it has. */
+type VoiceTurn = { request: string; ended?: { answer: string; reason: string } }
 
 /** The running bridge: its child, and the voice prompts whose turns have not started. */
 type Bridge = { child: Child; waiting: VoicePrompt[] }
@@ -53,11 +57,18 @@ let bridge: Bridge | undefined
 // with one prompt only: whoever sends the next prompt takes it (takeNoteForNextPrompt).
 let noteForNextPrompt: string | undefined
 
+// Voice requests' turns, by turn id, until a bridge hears them end. A call ended by voice or by
+// /prism off ends its bridge while Claude Code works on: the next bridge in this session is told
+// of each such turn (tellOfEarlierTurns), so the user hears a result that came while voice was
+// off, or that comes in the new call.
+const voiceTurns = new Map<string, VoiceTurn>()
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // A reload ended the bridge child; what the band held is stale.
     await update($, band, () => null)
     noteForNextPrompt = undefined
+    voiceTurns.clear()
     await $.command.register({
       name: 'prism',
       description: 'Talk to this session by voice (/prism off to stop)',
@@ -105,8 +116,9 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined && bridge !== undefined) {
-      const task = takeVoicePrompt(bridge, e.text)
-      await send($, { type: 'turn.started', turn: e.turnId, task, text: e.text })
+      const prompt = takeVoicePrompt(bridge, e.text)
+      if (prompt !== undefined) voiceTurns.set(e.turnId, { request: prompt.request })
+      await send($, { type: 'turn.started', turn: e.turnId, task: prompt?.task ?? null, text: e.text })
     }
     return next(e)
   })
@@ -122,7 +134,14 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
-      await send($, { type: 'turn.ended', turn: e.turnId, answer: e.answer, reason: e.reason })
+      const ended = { answer: e.answer, reason: e.reason }
+      const voiceTurn = voiceTurns.get(e.turnId)
+      if (bridge === undefined && voiceTurn !== undefined) {
+        voiceTurn.ended = ended // Voice is off: the next bridge says it.
+      } else {
+        voiceTurns.delete(e.turnId)
+        await send($, { type: 'turn.ended', turn: e.turnId, ...ended })
+      }
     }
     return next(e)
   })
@@ -253,6 +272,7 @@ async function startBridge($: Engine, options: PluginOptions): Promise<void> {
   const started: Bridge = { child: token, waiting: [] }
   bridge = started
   void relay($, started)
+  await tellOfEarlierTurns($)
   await sendHistory($)
 }
 
@@ -296,6 +316,20 @@ async function sendHistory($: Engine): Promise<void> {
     .filter(m => m.text.trim() !== '' && (m.toolResults?.length ?? 0) === 0)
     .map(m => ({ role: m.role, text: m.text }))
   if (messages.length > 0) await send($, { type: 'history', messages })
+}
+
+/**
+ * Tells a new bridge of the voice turns an earlier call left: each still running, and each that
+ * ended while voice was off, with its end. Those results are the new bridge's to say now.
+ */
+async function tellOfEarlierTurns($: Engine): Promise<void> {
+  for (const [turn, { request, ended }] of voiceTurns) {
+    await send($, { type: 'turn.from_earlier_call', turn, request })
+    if (ended !== undefined) {
+      voiceTurns.delete(turn)
+      await send($, { type: 'turn.ended', turn, ...ended })
+    }
+  }
 }
 
 async function stopBridge($: Engine): Promise<void> {
@@ -351,7 +385,7 @@ async function carryOut($: Engine, running: Bridge, line: string): Promise<void>
       // context: the note goes first in its text.
       const note = takeNoteForNextPrompt()
       const text = note === undefined ? command.text : `${note}\n\n${command.text}`
-      running.waiting.push({ task: command.task, text })
+      running.waiting.push({ task: command.task, text, request: command.request })
       // Resolves once the turn starts, which may be after the running one ends: not awaited.
       void $.prompt.submit({ text, asUser: true }).catch(error =>
         $.ui.log(`prism-voice: could not submit task ${command.task}: ${error}`),
@@ -390,11 +424,10 @@ function takeNoteForNextPrompt(): string | undefined {
   return note
 }
 
-/** The voice task whose prompt this turn runs, matched by text; null for any other turn. */
-function takeVoicePrompt(running: Bridge, text: string): string | null {
+/** The voice prompt this turn runs, matched by text; undefined for any other turn. */
+function takeVoicePrompt(running: Bridge, text: string): VoicePrompt | undefined {
   const index = running.waiting.findIndex(prompt => prompt.text.trim() === text.trim())
-  const [prompt] = index < 0 ? [] : running.waiting.splice(index, 1)
-  return prompt?.task ?? null
+  return index < 0 ? undefined : running.waiting.splice(index, 1)[0]
 }
 
 /** The part of a tool's input a person would name: the file, the command, the pattern. */

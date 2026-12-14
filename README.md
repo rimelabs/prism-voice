@@ -65,7 +65,8 @@ Claude Code: working on "add a test for the date parser"
   it in the terminal.
 - "Use a different voice", "talk a bit faster" or a voice's name changes how Prism sounds.
 - "OK, let's stop here" or "bye" ends the call; Claude Code's work goes on. While Claude Code
-  works, Prism asks first. `/prism` starts again.
+  works, Prism asks first. `/prism` starts again, and Prism then says a voice request's result
+  that came while voice was off, right after its greeting.
 - `/prism` in a session you've been typing in picks up from there: Prism knows your last
   prompts and Claude Code's replies, and may open with "You were adding unit conversions; want
   to keep going?".
@@ -168,7 +169,9 @@ serves the voice page and holds the call with Prism. When Prism hands off a task
 submits it to your session as your own prompt. The plugin tells the bridge what happens in the
 session: typed prompts, each step, the result, permission prompts. Prism says the result in a
 sentence or two and never reads code aloud. When you type a request yourself, Prism is told the
-result but doesn't say it: you are at the terminal.
+result but doesn't say it: you are at the terminal. A voice request whose call ends first (a
+goodbye or `/prism off` while Claude Code works) is kept by the plugin until a bridge hears its
+turn end: the next `/prism` in the session tells the new bridge, which says the result.
 
 Prism closes a conversation after 5 minutes in which it hears nothing but the mic. While work
 runs, the bridge adds a status note every 4 minutes, which keeps the call open. When nothing
