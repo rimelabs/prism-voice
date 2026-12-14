@@ -156,6 +156,16 @@ WITH_MEMORY = (
     "is no record of earlier work.\n")
 
 
+# With a hand-off still open, Prism took a request added to it as handed over already, said "Got
+# it", and nothing reached Claude Code. The last sentence keeps small talk and progress questions
+# from turning into checks on the work. Client mode only: tool mode's hand-off is answered at once.
+ADD_ON_REQUESTS = (
+    "- If the user adds to or changes a request while Claude Code is still working, call "
+    "call_expert with expert-1 again, even when it sounds like part of the same request. Never "
+    "say you'll add something without handing it over. Small talk and questions about how the "
+    "work is going are not new requests.\n")
+
+
 def prism_instructions(mode: DelegationMode, memory: str = "") -> str:
     """Prism's instructions. `memory`: what it remembers of earlier work in this project, put
     at the end; "" for none, which leaves the instructions as they were before memory."""
@@ -173,6 +183,7 @@ def prism_instructions(mode: DelegationMode, memory: str = "") -> str:
         "- \"Can you…?\" about something Claude Code can do is a request: say yes and hand it "
         "over. Never say you can't do something Claude Code can do.\n"
         + (WITH_MEMORY if memory else ONLY_THIS_CALL)
+        + (ADD_ON_REQUESTS if mode is DelegationMode.CLIENT else "")
         + "- If a request is too vague to act on, ask one short question first.\n"
         f"- When you hand a request over, say one short line such as: {HANDOFF_LINE} Never say "
         "it is done or what it found until the result comes back. When Claude Code's answer "

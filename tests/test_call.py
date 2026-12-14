@@ -84,6 +84,21 @@ async def test_prism_is_told_questions_about_the_project_go_to_claude_code(
                           "to Claude Code.")
 
 
+async def test_prism_is_told_to_hand_over_a_request_added_while_claude_code_works(monkeypatch,
+                                                                                 tmp_path):
+    # With a hand-off still open, Prism answered "Actually, add feet to meters too." with
+    # "Got it, feet to meters as well." and handed nothing over. Tool mode has no open hand-off:
+    # its tool is answered at once.
+    line = ("- If the user adds to or changes a request while Claude Code is still working, call "
+            "call_expert with expert-1 again, even when it sounds like part of the same request. "
+            "Never say you'll add something without handing it over. Small talk and questions "
+            "about how the work is going are not new requests.\n")
+    async with running_call(monkeypatch, tmp_path) as call:
+        assert line in call.prism.settings["instructions"]
+    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
+        assert "call_expert" not in call.prism.settings["instructions"]
+
+
 async def test_prism_offers_its_voice_and_speed_when_asked_what_it_can_do(monkeypatch,
                                                                          tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:

@@ -55,6 +55,8 @@ Claude Code: working on "add a test for the date parser"
 - **Stop** stops what Claude Code is doing. Saying "stop" does the same.
 - You can pause mid-request. If Prism hands off the first half and you go on within a second
   or two, the rest goes to Claude Code with it.
+- You can add to a request while Claude Code works: "Actually, add feet to meters too" goes
+  to Claude Code as a request of its own, after the one it is on.
 - "How's it going?" gets a short progress report.
 - After a result, Prism may offer the next step Claude Code suggests ("Want me to run the
   tests?"). Say yes and it goes to Claude Code. If Prism already asked something with the
