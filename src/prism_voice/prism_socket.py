@@ -4,7 +4,7 @@ The SDK (0.1.0a33) has no delegation yet. DelegatingSocket wraps the SDK's WebSo
 `delegation` in the first session.update, hands session.delegation.* events to a listener, and
 sends a delegation's answer as a function_call_output, waiting for Prism's ack. Everything else
 (audio, barge-in, tools, history) goes through the SDK. Delete this shim once the SDK has
-delegation. Copied from claude-voice (prism_delegation.py), unchanged in behaviour.
+delegation.
 """
 
 from __future__ import annotations

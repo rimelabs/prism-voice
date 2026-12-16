@@ -562,7 +562,7 @@ class Desk:
             return
         # Prism reports an answered delegation in a reply of its own, even after its reply to
         # the stop tool said the same. Unanswered, the delegation times out, which Prism never
-        # reports (#4846's call reports).
+        # reports.
         self._cancel_deadline(request)
         request.delivery = Delivery.SETTLED
 

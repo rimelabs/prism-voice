@@ -2,7 +2,7 @@
 
 Each fake reads only its own wire: FakePrism sees the JSON events the bridge sends through the
 Rime SDK, FakePage sees the messages the bridge sends to the browser, and FakePlugin sees the
-commands the bridge writes for the plugin. FakePrism and FakePage are copied from claude-voice.
+commands the bridge writes for the plugin.
 """
 
 from __future__ import annotations
