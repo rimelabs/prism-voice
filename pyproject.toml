@@ -1,6 +1,6 @@
 [project]
 name = "prism-voice"
-version = "0.1.0"
+version = "0.2.1"
 description = "Talk to your running Claude Code session through Rime's Prism."
 readme = "README.md"
 license = "MIT"
