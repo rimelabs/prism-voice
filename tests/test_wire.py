@@ -1,7 +1,7 @@
 """The JSON lines between the plugin (TypeScript, inside Claude Code) and the bridge.
 
-The lines here are spelled exactly as hooks/register.ts writes them; if either side changes a
-field name, these tests and register.test.ts disagree.
+The lines here are spelled exactly as hooks/register.tsx writes them; if either side changes a
+field name, these tests and register.test.tsx disagree.
 """
 
 import json

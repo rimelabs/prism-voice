@@ -1,6 +1,6 @@
 """The JSON lines between the plugin and the bridge.
 
-The plugin (hooks/register.ts, inside Claude Code) writes one event per line to the bridge's
+The plugin (hooks/register.tsx, inside Claude Code) writes one event per line to the bridge's
 stdin; the bridge writes one command per line to its stdout. The protocol names turns and
 prompts, not Claude Code internals, so another coding agent could speak it.
 
