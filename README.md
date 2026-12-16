@@ -1,10 +1,10 @@
 # prism-voice
 
 Talk to the Claude Code session you already have open. Rime's
-[Prism](https://rime.ai) is the voice: it chats with you, asks when a request is unclear, hands
-real work to Claude Code, and tells you in a sentence or two how it went. Claude Code does the
-work in your session, on your account. Typing in the terminal keeps working: it is the same
-session, and Prism knows what you typed.
+[Prism](https://docs.rime.ai/docs/prism/overview) is the voice: it chats with you, asks when a
+request is unclear, hands real work to Claude Code, and tells you in a sentence or two how it
+went. Claude Code does the work in your session, on your account. Typing in the terminal keeps
+working: it is the same session, and Prism knows what you typed.
 
 ## Install
 
@@ -15,16 +15,16 @@ claude plugin install prism-voice --marketplace rimelabs/prism-voice
 ```
 
 Or, in Claude Code, `/plugin install prism-voice --marketplace rimelabs/prism-voice`, and
-answer `y` to add the marketplace. The repo is private to Rime's GitHub organization, so git
-on your machine must be able to clone it.
+answer `y` to add the marketplace.
 
 Then, in Claude Code, run `/plugin configure prism-voice@prism-voice`. For Rime's hosted
 Prism, set:
 
-- **Rime API key**: your key. Claude Code keeps it with its credentials, not in
-  `settings.json`, and the plugin hands it to the bridge in its environment only.
+- **Rime API key**: your key, from [API Tokens](https://app.rime.ai/tokens) in the Rime
+  dashboard. Claude Code keeps it with its credentials, not in `settings.json`, and the plugin
+  hands it to the bridge in its environment only.
 - **Delegation**: `tool`, until the hosted Prism has client delegation. The default,
-  `client`, needs a Prism that has it, such as one built from source.
+  `client`, needs a Prism that has it.
 
 For another Prism, see [Where it runs](#where-it-runs).
 
@@ -34,7 +34,7 @@ You need:
 
 - Claude Code; tested on 2.1.346.
 - [uv](https://docs.astral.sh/uv/) on your `PATH`. The first `/prism` downloads the bridge's
-  Python packages, about 36 MB, and Python 3.12 if you don't have it.
+  Python packages, about 36 MB, and Python 3.13 if you don't have it.
 - Chrome, Edge, Chromium or Brave, for the voice window.
 - A Rime API key, for Rime's hosted Prism only.
 
@@ -146,9 +146,9 @@ window is open, so one tab serves them all. Through a forwarded port it is still
 your browser, which lets it use the mic. In a plain browser tab, click Start once; it lasts as
 long as the tab.
 
-Prism can run elsewhere too. For a Prism on your tailnet, set Prism URL to
-`wss://<machine>.<tailnet>.ts.net:<port>/v1/realtime`: no key needed, and Delegation stays
-`client` if that Prism has client delegation.
+To use a Prism other than Rime's hosted one, set Prism URL to its `/v1/realtime` WebSocket
+URL, such as `ws://127.0.0.1:<port>/v1/realtime`. Only Rime's hosted Prism needs a key.
+Delegation can stay `client` if that Prism has client delegation.
 
 ## Options
 
@@ -157,8 +157,8 @@ Set them with `/plugin configure prism-voice@prism-voice`. `/config` lists all b
 | Option | Default | |
 |---|---|---|
 | Rime API key | none | Needed only for Rime's hosted Prism. |
-| Delegation | `client` | `tool` until the hosted Prism has client delegation. |
-| Prism URL | Rime's hosted Prism | Another Prism, such as one on this machine or your tailnet (no key needed). |
+| Delegation | `client` | How Prism hands work to Claude Code: `client` (Prism's client delegation) or `tool` (an ordinary tool call). `tool` until the hosted Prism has client delegation. |
+| Prism URL | Rime's hosted Prism | Another Prism's `/v1/realtime` URL, which needs no key. |
 | Voice | Prism's default | A Prism voice name. |
 | Port | `8790` | The voice page's port. |
 | Progress lines | on | A short spoken update every 5 minutes of silence during a long voice request. |
@@ -242,9 +242,10 @@ Outside IN_CALL the mic is off. Entering WAITING drops the last call's audio and
 
 ```
 uv sync
-uv run pytest                 # the bridge
-claude plugin test .          # the plugin's hooks and band
-claude --plugin-dir .         # a session with this checkout loaded
+uv run playwright install chromium   # once: the page tests skip without it
+uv run pytest                        # the bridge
+claude plugin test .                 # the plugin's hooks and band
+claude --plugin-dir .                # a session with this checkout loaded
 ```
 
 That session reloads the plugin when `hooks/register.tsx` changes. The reload ends the call: type
@@ -256,3 +257,7 @@ what Prism says back. Its docstring has the command.
 
 `scripts/check_band_link.py` checks that the band shows the voice page's URL whole on one row at
 several terminal widths, in a real Claude Code. It needs no Prism and sends nothing to the model.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
