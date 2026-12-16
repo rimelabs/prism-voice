@@ -535,6 +535,19 @@ async def test_a_delegation_prism_gave_up_on_gets_no_late_answer(monkeypatch, tm
         assert any("Migrated." in note for note in call.prism.system_notes())
 
 
+async def test_a_cancelled_delegation_stops_its_work_and_is_never_answered(
+        monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path, answer_by_s=0.3) as call:
+        await voice_task(call, "migrate the database", "call_1", "u1")
+        call.prism.delegation_cancelled("call_1")
+        assert await call.plugin.next("abort") == {"type": "abort", "turn": "u1",
+                                                   "note_for_next_prompt": ""}
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="", reason="aborted"))
+        await asyncio.sleep(0.6)  # Past the delegation's answer deadline.
+        assert call.prism.answers("call_1") == []
+        assert call.prism.proactive_replies() == []
+
+
 async def test_tool_mode_offers_call_claude_code_and_announces_the_result(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
         session = call.prism.settings
