@@ -7,8 +7,11 @@ recorded from the page and transcribed.
 
 Claude Code runs in a pseudo-terminal with its own config directory under --out: the plugin is
 installed there from this folder's marketplace, as a reader would install it, and the session
-bills the Anthropic API key in --anthropic-key-file. The Rime key in --rime-key-file pays for
-the synthesized speech and the transcripts. Neither key is printed or written anywhere.
+bills the Anthropic API key. The Rime key pays for the synthesized speech and the transcripts,
+and for the call itself when Prism is Rime's hosted one, as it is without --prism-url: then it
+goes into the run's plugin config under --out, as /plugin configure would set it. Each key
+comes from --anthropic-key-file and --rime-key-file when given, else from ANTHROPIC_API_KEY and
+RIME_API_KEY. Neither key is printed.
 
 --page-only URL skips Claude Code: it opens a voice page already served (say, one forwarded
 from another machine) with Chromium's own fake microphone playing --mic-wav, and records what
@@ -48,9 +51,14 @@ from pathlib import Path
 
 import pyte
 from playwright.async_api import Page, async_playwright
+from prism_voice.__main__ import is_rime_hosted
+from prism_voice.call import PRODUCTION_URL
 from rimelabs_sdk import AudioFormat, Rime
 
 REPO = Path(__file__).resolve().parent.parent
+# The session reads its Anthropic key from here through apiKeyHelper. Not ANTHROPIC_API_KEY:
+# an interactive session stops to ask before it uses a key it finds there.
+SESSION_KEY_VARIABLE = "PRISM_VOICE_RUN_ANTHROPIC_KEY"
 RATE = 16000
 LINK = re.compile(r"http://localhost:\d+/[A-Za-z0-9_-]+/")
 # Claude Code's permission dialog. It takes the prompt's place, and the band with it.
@@ -388,7 +396,16 @@ def make_project(path: Path) -> None:
     subprocess.run([*git, "commit", "-qm", "A small calculator"], check=True)
 
 
-def claude_env(config: Path) -> dict[str, str]:
+def key_from(file: Path | None, variable: str) -> str:
+    """The key in file when a flag gives one, else in the environment variable. The error names
+    where it looked, never the key."""
+    key = file.read_text().strip() if file else os.environ.get(variable, "").strip()
+    if not key:
+        raise SystemExit(f"no key in {file}" if file else f"{variable} is not set")
+    return key
+
+
+def claude_env(config: Path, anthropic_key: str | None = None) -> dict[str, str]:
     # A clean environment: this machine's own Claude Code variables stay out of the session.
     keep = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "PATH", "SSH_CONNECTION", "SSH_CLIENT",
             "XDG_RUNTIME_DIR")
@@ -396,10 +413,15 @@ def claude_env(config: Path) -> dict[str, str]:
     # No auto-update: the run must not change the claude this machine has installed.
     env.update(TERM="xterm-256color", COLORTERM="truecolor", CLAUDE_CONFIG_DIR=str(config),
                DISABLE_AUTOUPDATER="1")
+    if anthropic_key:
+        env[SESSION_KEY_VARIABLE] = anthropic_key
     return env
 
 
 def install_plugin(config: Path, project: Path, args) -> None:
+    options = {"prism_url": args.prism_url, "delegation": args.delegation, "port": args.port}
+    if is_rime_hosted(args.prism_url or PRODUCTION_URL):
+        options["rime_api_key"] = args.rime_key
     config.mkdir(parents=True)
     (config / ".claude.json").write_text(json.dumps({
         "hasCompletedOnboarding": True,
@@ -408,8 +430,8 @@ def install_plugin(config: Path, project: Path, args) -> None:
                                     "hasCompletedProjectOnboarding": True}},
     }))
     (config / "settings.json").write_text(json.dumps({
-        # The key stays in its file: Claude Code runs this command to read it.
-        "apiKeyHelper": f"cat {args.anthropic_key_file}",
+        # The key stays out of the config: Claude Code runs this command to read it.
+        "apiKeyHelper": f"printenv {SESSION_KEY_VARIABLE}",
         "model": args.model,
         # Prompts on, so the permission scenario gets one; edits and tests run without asking.
         "permissions": {"defaultMode": "default",
@@ -417,8 +439,7 @@ def install_plugin(config: Path, project: Path, args) -> None:
                                   "Bash(python -m pytest:*)", "Bash(pytest:*)", "Bash(cd:*)",
                                   "Bash(ls:*)", "Bash(cat:*)", "Bash(git ls-files:*)",
                                   "Bash(git status:*)"]},
-        "pluginConfigs": {"prism-voice@prism-voice": {"options": {
-            "prism_url": args.prism_url, "delegation": args.delegation, "port": args.port}}},
+        "pluginConfigs": {"prism-voice@prism-voice": {"options": options}},
     }, indent=1))
     env = claude_env(config)
     for command in (["plugin", "marketplace", "add", str(REPO)],
@@ -680,7 +701,7 @@ async def with_claude_code(args, out: Path, rime: Rime) -> None:
     config = out / "claude-config"
     make_project(project)
     install_plugin(config, project, args)
-    env = claude_env(config)
+    env = claude_env(config, args.anthropic_key)
     if args.prompt_suggestions:
         # An API-key session like this one showed no prompt suggestions on its own (12-12).
         # The --prompt-suggestions flag is for print mode only.
@@ -781,8 +802,9 @@ async def main() -> None:
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--model", default="sonnet")
     parser.add_argument("--anthropic-key-file", type=Path,
-                        default=Path.home() / ".anthropic-api-key")
-    parser.add_argument("--rime-key-file", type=Path, default=Path.home() / ".rime-api-key")
+                        help="a file with the Anthropic API key (default: $ANTHROPIC_API_KEY)")
+    parser.add_argument("--rime-key-file", type=Path,
+                        help="a file with the Rime API key (default: $RIME_API_KEY)")
     parser.add_argument("--chrome", help="a Chrome or Chromium to use instead of Playwright's")
     parser.add_argument("--scenarios", default="123456",
                         help="which scenarios to run, in the order given (default: 1-6)")
@@ -795,13 +817,16 @@ async def main() -> None:
     args = parser.parse_args()
     if args.out.exists() and any(args.out.iterdir()) and not args.page_only:
         raise SystemExit(f"{args.out} is not empty")
+    args.rime_key = key_from(args.rime_key_file, "RIME_API_KEY")
+    if not args.page_only:
+        if shutil.which("claude") is None:
+            raise SystemExit("claude is not on PATH")
+        args.anthropic_key = key_from(args.anthropic_key_file, "ANTHROPIC_API_KEY")
     args.out.mkdir(parents=True, exist_ok=True)
-    async with Rime(api_key=args.rime_key_file.read_text().strip()) as rime:
+    async with Rime(api_key=args.rime_key) as rime:
         if args.page_only:
             await page_only(args, args.out, rime)
         else:
-            if shutil.which("claude") is None:
-                raise SystemExit("claude is not on PATH")
             await with_claude_code(args, args.out, rime)
 
 

@@ -4,7 +4,8 @@ VS Code's terminal opens the URL it reads on screen, not the hyperlink under it,
 across two rows opens its first half: a 404. For each width this starts Claude Code in a
 pseudo-terminal with the plugin installed from this folder, types /prism, and looks for the
 page's URL (the hyperlink's target) whole on one row. No prompt reaches the model and no Prism is
-called; the session's API key is only needed to reach the prompt.
+called; the session's API key (--anthropic-key-file, else ANTHROPIC_API_KEY) is only needed to
+reach the prompt.
 
     uv run --with pyte python scripts/check_band_link.py --out /tmp/band-link
 
@@ -21,7 +22,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from real_run import LINK, Terminal, claude_env, install_plugin, make_project
+from real_run import LINK, Terminal, claude_env, install_plugin, key_from, make_project
 
 # 60: "Prism: open" and the URL don't fit on one row together, and the URL must not be what gives.
 WIDTHS = (60, 80, 100, 160)
@@ -47,9 +48,8 @@ async def check(columns: int, args: argparse.Namespace) -> bool:
     project, config = out / "project", out / "claude-config"
     make_project(project)
     install_plugin(config, project, SimpleNamespace(
-        anthropic_key_file=args.anthropic_key_file, model="sonnet", prism_url=NO_PRISM,
-        delegation="client", port=args.port))
-    env = claude_env(config)
+        model="sonnet", prism_url=NO_PRISM, delegation="client", port=args.port))
+    env = claude_env(config, args.anthropic_key)
     # As over SSH or VS Code Remote: no window opens, and the band gives its longest hint.
     env.setdefault("SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22")
     raw = out / "terminal.raw"
@@ -80,8 +80,9 @@ async def main() -> int:
                         help="terminal widths to check, comma-separated")
     parser.add_argument("--port", type=int, default=8795)
     parser.add_argument("--anthropic-key-file", type=Path,
-                        default=Path.home() / ".anthropic-api-key")
+                        help="a file with the Anthropic API key (default: $ANTHROPIC_API_KEY)")
     args = parser.parse_args()
+    args.anthropic_key = key_from(args.anthropic_key_file, "ANTHROPIC_API_KEY")
     # Absolute: Claude Code runs in the project folder and reads its config dir from there.
     args.out = args.out.resolve()
     if args.out.exists() and any(args.out.iterdir()):

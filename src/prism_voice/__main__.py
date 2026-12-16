@@ -114,6 +114,12 @@ def _path(environ: Mapping[str, str], name: str) -> Path | None:
     return Path(value) if value else None
 
 
+def is_rime_hosted(prism_url: str) -> bool:
+    """Whether this Prism is Rime's hosted one: the only kind that needs a Rime key."""
+    host = urlparse(prism_url).hostname or ""
+    return host == RIME_DOMAIN or host.endswith("." + RIME_DOMAIN)
+
+
 def rime_key_for(settings: CallSettings) -> str | None:
     """The key for the SDK, or None when Prism needs one and none is set. Only Rime's hosted
     Prism needs a key; any other (this machine, a team's Prism on a tailnet) gets a placeholder,
@@ -121,9 +127,7 @@ def rime_key_for(settings: CallSettings) -> str | None:
     key = os.environ.get("RIME_API_KEY", "").strip()
     if key:
         return key
-    host = urlparse(settings.prism_url).hostname or ""
-    is_rime_hosted = host == RIME_DOMAIN or host.endswith("." + RIME_DOMAIN)
-    return None if is_rime_hosted else "local"
+    return None if is_rime_hosted(settings.prism_url) else "local"
 
 
 # The page shows it until the next bridge takes it: the window follows the voice.
