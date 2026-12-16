@@ -428,14 +428,24 @@ class Desk:
                                      request=request.task.request))
 
     def on_delegation_done(self, delegation_id: str, status: str) -> None:
-        if status != "failed":
+        if status not in ("failed", "cancelled"):
             return
         request = next((q for q in self._requests.values()
                         if q.delegation_id == delegation_id), None)
-        if request is not None and request.delivery is Delivery.ANSWER:
+        if request is None or request.delivery is not Delivery.ANSWER:
+            return
+        self._cancel_deadline(request)
+        if status == "failed":
             # Prism gave up waiting; it refuses a late answer, so the result is announced.
-            self._cancel_deadline(request)
             request.delivery = Delivery.ANNOUNCE
+            return
+        # The delegation's call was deleted: Prism refuses any answer and nobody waits for the
+        # result, so Claude Code's work on it stops.
+        request.delivery = Delivery.SETTLED
+        task = self.board.drop(request.task.id) or request.task
+        if task.state is TaskState.RUNNING and task.turn is not None:
+            self.plugin.send(wire.Abort(turn=task.turn))
+        self.log("desk", "delegation.cancelled", task=task.id)
 
     def _queue(self, text: str, delivery: Delivery, prompt: str | None = None) -> VoiceRequest:
         task = self.board.add_voice(text, prompt)

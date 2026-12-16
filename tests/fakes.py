@@ -103,6 +103,12 @@ class FakePrism:
         self.timed_out.add(delegation_id)
         self.emit("session.delegation.done", delegation_id=delegation_id, status="failed")
 
+    def delegation_cancelled(self, delegation_id: str) -> None:
+        """The delegation's call was deleted: Prism refuses later advice with conflict."""
+        self.delegations.discard(delegation_id)
+        self.timed_out.add(delegation_id)
+        self.emit("session.delegation.done", delegation_id=delegation_id, status="cancelled")
+
     def idle_close(self, idle_timeout_s: float = 300) -> None:
         """Prism closes the conversation: nothing but mic audio came for idle_timeout_s."""
         self.emit("session.idle_timeout", reason="idle_timeout", idle_timeout_s=idle_timeout_s)
