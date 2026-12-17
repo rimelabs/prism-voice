@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -52,7 +53,6 @@ from .instructions import (
 )
 from .memory import PAST_CHARS, MemoryPlaces, Preference, ProjectMemory
 from .page_audio import BrowserPlayback, MicSource, SpeechGate
-from .prism_socket import DelegatingSocket, connect_with_delegation
 from .progress import ProgressReports
 from .recap import Recap
 from .spoken import spoken
@@ -147,12 +147,25 @@ class Speech:
     speed: float | None = None
 
 
+@dataclass(frozen=True)
+class Delegation:
+    """A request Prism handed over (call_expert), and the conversation it came on: only that
+    conversation can take its answer."""
+
+    ref: r.DelegationRef
+    session: r.RealtimeSession
+
+    async def answer(self, output: str) -> None:
+        """Returns once Prism takes the answer. Raises if Prism refuses it or the conversation
+        is gone."""
+        await self.session.answer_delegation(self.ref, output)
+
+
 @dataclass(eq=False)
 class VoiceRequest:
     task: Task
     delivery: Delivery
-    delegation_id: str | None = None
-    socket: DelegatingSocket | None = None
+    delegation: Delegation | None = None
     deadline: asyncio.TimerHandle | None = field(default=None, repr=False)
 
 
@@ -234,7 +247,7 @@ class Desk:
         return self.recap.note(PAST_CHARS - len(self.memory_block))
 
     @property
-    def delegation(self) -> dict:
+    def delegation(self) -> r.ClientDelegation:
         return delegation_settings(self.settings.delegation_timeout_s)
 
     # --- The plugin's events --------------------------------------------------------------
@@ -376,24 +389,22 @@ class Desk:
             still_due=lambda: self.board.permission is change)
 
     # --- Requests in -----------------------------------------------------------------------
-    def on_delegation_created(self, delegation_id: str, socket: DelegatingSocket) -> None:
+    def on_delegation_started(self, delegation: Delegation) -> None:
         # Here, not in the task: words said after this event are never an earlier request's.
         request_number = self.conversation.cut()
-        self._spawn(self._take_delegation(delegation_id, socket, request_number))
+        self._spawn(self._take_delegation(delegation, request_number))
 
-    async def _take_delegation(self, delegation_id: str, socket: DelegatingSocket,
-                               request_number: int) -> None:
+    async def _take_delegation(self, delegation: Delegation, request_number: int) -> None:
         said = await self.conversation.take(self.settings.transcript_wait_s)
         offered, self._offered = self._offered, None
         if not said.user_words:
-            await self._send(socket, delegation_id, json.dumps({"answer": (
+            await self._send(delegation, json.dumps({"answer": (
                 "Partial: Nothing went to Claude Code: no request was heard. Ask the user what "
                 "they want done.")}))
             return
         # Queued, not yet sent: a stop meanwhile drops it like any queued request.
         request = self._queue(said.user_words, Delivery.ANSWER, prompt=said.prompt(offered))
-        request.delegation_id = delegation_id
-        request.socket = socket
+        request.delegation = delegation
         request.deadline = asyncio.get_running_loop().call_later(
             self.settings.answer_by_s, self._deadline_passed, request)
         await self._send_with_follow_on(request, said, offered, request_number)
@@ -413,11 +424,11 @@ class Desk:
         self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text(),
                                      request=request.task.request))
 
-    def on_delegation_done(self, delegation_id: str, status: str) -> None:
+    def on_delegation_ended(self, ref: r.DelegationRef, status: str) -> None:
         if status not in ("failed", "cancelled"):
             return
         request = next((q for q in self._requests.values()
-                        if q.delegation_id == delegation_id), None)
+                        if q.delegation is not None and q.delegation.ref == ref), None)
         if request is None or request.delivery is not Delivery.ANSWER:
             return
         self._cancel_deadline(request)
@@ -457,23 +468,24 @@ class Desk:
         """A Partial answer now; the result is announced when it comes."""
         self._cancel_deadline(request)
         request.delivery = Delivery.ANNOUNCE
-        self._spawn(self._send(request.socket, request.delegation_id, json.dumps({"answer": text})))
+        self._spawn(self._send(request.delegation, json.dumps({"answer": text})))
 
     async def _answer_or_announce(self, request: VoiceRequest, output: str) -> None:
-        if not await self._send(request.socket, request.delegation_id, output):
-            # The connection it came on is gone: say the result on the next one.
+        if not await self._send(request.delegation, output):
+            # Prism refused it, or the conversation it came on is gone: say the result as an
+            # announcement, on this conversation or the next.
             self.announcer.announce(_voice_result(request.task), RESULT_INSTRUCTION)
 
-    async def _send(self, socket: DelegatingSocket | None, delegation_id: str | None,
-                    output: str) -> bool:
-        if socket is None or delegation_id is None:
+    async def _send(self, delegation: Delegation | None, output: str) -> bool:
+        if delegation is None:
             return False
         try:
-            await socket.send_answer(delegation_id, output)
-            self.log("desk", "answer.sent", delegation=delegation_id, output=output)
+            await delegation.answer(output)
+            self.log("desk", "answer.sent", delegation=delegation.ref.delegation_id, output=output)
             return True
-        except Exception as error:  # A closed connection, or Prism refusing it.
-            self.log("desk", "answer.failed", delegation=delegation_id, error=repr(error))
+        except Exception as error:  # A closed conversation, or Prism refusing it.
+            self.log("desk", "answer.failed", delegation=delegation.ref.delegation_id,
+                     error=repr(error))
             return False
 
     def _cancel_deadline(self, request: VoiceRequest) -> None:
@@ -807,11 +819,9 @@ class VoiceCall:
                 if self._ending:
                     return
             try:
-                async with connect_with_delegation(
-                    self.rime,
+                async with self.rime.realtime.connect(
                     delegation=self.desk.delegation,
                     barge_in_opener=BARGE_IN_OPENER,
-                    on_delegation=self._on_delegation,
                     endpoint=self.settings.prism_url,
                     voice=self.desk.speech.voice,
                     speed=self.desk.speech.speed,
@@ -835,7 +845,7 @@ class VoiceCall:
                     self._greet_if_due()
                     self._spawn(self._check_progress(session))
                     await r.run_conversation(session, source=self.mic, playback=self.playback,
-                                             on_event=self._on_event)
+                                             on_event=functools.partial(self._on_event, session))
                     return
             except r.RealtimeIdleTimeout as idle:
                 self.log("prism", "closed", reason="idle", idle_timeout_s=idle.idle_timeout_s)
@@ -972,16 +982,7 @@ class VoiceCall:
             self.desk.panel.tick()
             await asyncio.sleep(self.settings.progress_check_s)
 
-    def _on_delegation(self, socket: DelegatingSocket, event: dict[str, Any]) -> None:
-        kind = event.get("type")
-        self.log("prism", kind or "delegation.unknown", **{k: v for k, v in event.items()
-                                                          if k != "type"})
-        if kind == "session.delegation.created":
-            self.desk.on_delegation_created(event["delegation"]["id"], socket)
-        elif kind == "session.delegation.done":
-            self.desk.on_delegation_done(str(event.get("delegation_id")), str(event.get("status")))
-
-    def _on_event(self, event: r.SessionEvent) -> None:
+    def _on_event(self, session: r.RealtimeSession, event: r.SessionEvent) -> None:
         p = event.payload
         announcer = self.desk.announcer
         conversation = self.desk.conversation
@@ -1018,6 +1019,14 @@ class VoiceCall:
             self.log("prism", "tool.call", name=p.name, arguments=p.arguments)
             if self._rounds is not None:
                 self._rounds.on_call(p)
+        elif isinstance(p, r.DelegationStarted):
+            self.log("prism", "delegation.started", delegation=p.delegation.delegation_id,
+                     response=p.response.response_id, expert=p.expert)
+            self.desk.on_delegation_started(Delegation(p.delegation, session))
+        elif isinstance(p, r.DelegationEnded):
+            self.log("prism", "delegation.ended", delegation=p.delegation.delegation_id,
+                     status=p.status, answer=p.answer)
+            self.desk.on_delegation_ended(p.delegation, p.status)
         elif isinstance(p, r.FaultEvent):
             self.log("prism", "error", code=p.error.code, message=p.error.message)
 

@@ -7,7 +7,7 @@ license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.11",
-    "rimelabs-sdk==0.1.0a33",
+    "rimelabs-sdk==0.1.0a35",
 ]
 
 [project.scripts]

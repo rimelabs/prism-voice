@@ -12,7 +12,7 @@ QUIET = r.PrismFiller(type="none")
 HANDOFF_LINE = "Claude Code is on it."
 # After the user cuts a reply off, Prism opens its next reply with a word such as "Okay." or
 # "Hmm." unless told not to. Off, the reply starts with its answer.
-BARGE_IN_OPENER = {"type": "none"}
+BARGE_IN_OPENER = r.AddedLineSetting(type="none")
 # How a Partial answer tells Prism where Claude Code is; Prism says it as given.
 WAITING_FOR_OK = "Claude Code is waiting for your OK in the terminal to"
 STILL_WORKING = "Claude Code is still working on it."
@@ -105,10 +105,10 @@ def prism_tools() -> list[r.ToolDefinition]:
     ]
 
 
-def delegation_settings(timeout_s: float) -> dict:
-    """The first session.update's `delegation`."""
-    return {"type": "client", "client": {"timeout_ms": int(timeout_s * 1000)},
-            "filler": {"type": "text", "text": HANDOFF_LINE}}
+def delegation_settings(timeout_s: float) -> r.ClientDelegation:
+    """Client delegation, as each conversation turns it on when it connects."""
+    return r.ClientDelegation(timeout_ms=int(timeout_s * 1000),
+                              filler=r.DelegationFiller(type="text", text=HANDOFF_LINE))
 
 
 # Prism knows only this call: asked "where did we leave off?", it said it had no record of

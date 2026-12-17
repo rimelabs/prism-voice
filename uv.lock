@@ -734,7 +734,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.11" },
-    { name = "rimelabs-sdk", specifier = "==0.1.0a33" },
+    { name = "rimelabs-sdk", specifier = "==0.1.0a35" },
 ]
 
 [package.metadata.requires-dev]
@@ -910,20 +910,20 @@ wheels = [
 
 [[package]]
 name = "rime-api"
-version = "0.4.0"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "googleapis-common-protos" },
     { name = "protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/64/83/744175410cb0bbcc3a67cbb1655dd55ef7a77d411aa8eea367834366b546/rime_api-0.4.0.tar.gz", hash = "sha256:ffd20f8c07d2c017c0f818838888e4fefa80c1d0332bd41d2e6f1afa9c339da2", size = 33586, upload-time = "2026-10-10T06:07:46.798Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/09/83/b8464588e573c24569bbf9362a7b5ea4d872078ad1c78432d6ae6d20d205/rime_api-0.6.0.tar.gz", hash = "sha256:590807901d1d951b89463971284d5724f22cd42901c03cc689cdfd013fe6885a", size = 41559, upload-time = "2026-12-16T18:18:07.494Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/ba/3d9aa0cc37a73afd4dc0fa5db41ddc151eef90c8e43eb6b60617ed093a48/rime_api-0.4.0-py3-none-any.whl", hash = "sha256:0f4b899424d97b36d69a56ee12f3051cc4d18e1f605250fc3e50aa81a2cbabc4", size = 43524, upload-time = "2026-10-10T06:07:45.865Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/90/44a2e9251f437c1850114ea25a142e3d09bec26c248e3dbaa187c0c68aa1/rime_api-0.6.0-py3-none-any.whl", hash = "sha256:a64b00ac980bac7d2035c4a4132acc4e6a14ed9af3bc60ca52e2c0462b52dbe6", size = 52061, upload-time = "2026-12-16T18:18:06.457Z" },
 ]
 
 [[package]]
 name = "rimelabs-sdk"
-version = "0.1.0a33"
+version = "0.1.0a35"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "audioop-lts", marker = "python_full_version >= '3.13'" },
@@ -932,9 +932,9 @@ dependencies = [
     { name = "rime-api" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/51/a9/cada6ef665b898d2f8b55bba954d5d502469dd614da761246a4b044086c7/rimelabs_sdk-0.1.0a33.tar.gz", hash = "sha256:5cbe1ef801ccf409983ec1f64eaa8805571b682f81986fcce6ba6edc007c47cf", size = 264776, upload-time = "2026-12-03T22:47:07.221Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/06/ae/7bd0feff294c9f744cdf688a29d697d2a228d1a09489ea1acce90762afe4/rimelabs_sdk-0.1.0a35.tar.gz", hash = "sha256:6f52f0520091e2d29664f122695eb24409b7f6cea27afd53fc3866a44f040707", size = 292545, upload-time = "2026-12-17T06:56:11.072Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/66/139bcd790c9538318d9066aec2455b48331c7aa6560ab89d5ab2cc126749/rimelabs_sdk-0.1.0a33-py3-none-any.whl", hash = "sha256:40e9115b48f8fc616a7df3a02990f41fb1ed293c69f04026944037918a126f3d", size = 87287, upload-time = "2026-12-03T22:47:06.294Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/77/b7828b99df786ff875b12c97a170883a3f9e4ae67bd80e2efe3bd768f550/rimelabs_sdk-0.1.0a35-py3-none-any.whl", hash = "sha256:18989082a65283d1d8bd5c5c8e07a72ac182816b1c03b3d289ca32061721f236", size = 97992, upload-time = "2026-12-17T06:56:10.093Z" },
 ]
 
 [[package]]
