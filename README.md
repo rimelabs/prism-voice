@@ -10,7 +10,8 @@ working: it is the same session, and Prism knows what you typed.
 
 You need:
 
-- Claude Code; tested on 2.1.351.
+- Claude Code in a terminal or in VS Code; tested on 2.1.351. The Claude desktop app isn't
+  supported.
 - [uv](https://docs.astral.sh/uv/) on your `PATH`. The first `/prism` downloads the bridge's
   Python packages, about 36 MB, and Python 3.13 if you don't have it. Without uv, `/prism`
   says so and links to uv's install page.
@@ -145,6 +146,7 @@ The bridge serves the page on `127.0.0.1:8790` (the Port option changes it).
 | VS Code, local or Remote (SSH, containers) | VS Code forwards the port. Open the link in the band above the prompt. If 8790 is taken on your computer, VS Code picks another port: see its Ports view. |
 | Another machine over plain SSH | Connect with `ssh -L 8790:localhost:8790 <host>`, then open the link from the band on your computer. |
 | Cloud sessions (claude.ai/code) | Not supported yet. |
+| The Claude desktop app | Not supported. |
 
 When Claude Code runs on another machine, no window opens there; the band shows the link
 instead. The page is `http://localhost:8790/<key>/`, the same for all your sessions while the
