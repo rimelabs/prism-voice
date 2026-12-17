@@ -1,6 +1,6 @@
 {
   "name": "prism-voice",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Talk to your Claude Code session: Rime's Prism chats with you and hands the work to Claude Code.",
   "author": { "name": "Rime" },
   "homepage": "https://github.com/rimelabs/prism-voice",
