@@ -508,6 +508,29 @@ test('/prism off closes the bridge at once: nothing is sent after, and /prism st
   expect(bridge.opened.length).toBe(2)
 })
 
+test('without uv, /prism says that uv is missing and where to get it, and tries again next time', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on)
+  let opens = 0
+  on('process.open', () => {
+    opens += 1
+    // What Claude Code 2.1.351 rejects with when the executable isn't on its PATH.
+    return { deny: '$.process.spawn(uv) failed to start: ENOENT: Executable not found in $PATH: "uv"' }
+  })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+
+  const answer = await prism($)
+  await clock.settle()
+
+  expect(answer.text).toContain('needs uv')
+  expect(answer.text).toContain('https://docs.astral.sh/uv/getting-started/installation/')
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Prism/ })).toBeUndefined()
+  await ui.unmount()
+  await prism($)
+  expect(opens).toBe(2)
+})
+
 test('a bridge that exits on its own says why, in the band and the transcript, and /prism starts again', async ($, on) => {
   const shown = engine(on)
   const clock = mock.clock(on)

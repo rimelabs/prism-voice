@@ -43,6 +43,10 @@ type Bridge = { child: Child; waiting: VoicePrompt[] }
 const STEP_TEXT_LIMIT = 2000
 const DEFAULT_PORT = 8790
 const BRIDGE_EXITED = 'The voice bridge exited.'
+const NO_UV =
+  "Prism voice needs uv, which Claude Code can't find on its PATH. Install it " +
+  '(https://docs.astral.sh/uv/getting-started/installation/) and run /prism again; if this ' +
+  'still shows, restart Claude Code from a shell where `uv --version` works.'
 
 // What the band draws: the bridge's last view, `stopped` once it exits, null with voice off.
 // Change the tag when the view's fields change: an older value outlives a reload.
@@ -93,7 +97,13 @@ export const register: Register = (on, options) => {
           : 'Prism voice is running; its controls are above the prompt.',
       }
     }
-    await startBridge($, options)
+    try {
+      await startBridge($, options)
+    } catch (error) {
+      // Thrown, it would leave only Claude Code's "no answer came back".
+      if (isNotOnPath(error)) return { text: NO_UV }
+      throw error
+    }
     return { text: 'Starting Prism voice. Its controls are above the prompt.' }
   })
 
@@ -337,6 +347,14 @@ async function stopBridge($: Engine): Promise<void> {
   bridge = undefined
   await update($, band, () => null)
   if (stopping !== undefined) await $.process.close({ token: stopping.child }).catch(() => undefined)
+}
+
+/**
+ * Whether $.process.open failed because its executable, uv, is not on Claude Code's PATH. Claude
+ * Code 2.1.351 says: `$.process.spawn(uv) failed to start: ENOENT: Executable not found in $PATH`.
+ */
+function isNotOnPath(error: unknown): boolean {
+  return /failed to start: ENOENT/.test(String(error))
 }
 
 /** Reads the bridge's stdout until it exits, carrying out each command line. */

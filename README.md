@@ -13,7 +13,7 @@ You need:
 - Claude Code; tested on 2.1.351.
 - [uv](https://docs.astral.sh/uv/) on your `PATH`. The first `/prism` downloads the bridge's
   Python packages, about 36 MB, and Python 3.13 if you don't have it. Without uv, `/prism`
-  answers only "prism-voice registered /prism but no answer came back".
+  says so and links to uv's install page.
 - Chrome, Edge, Chromium or Brave, for the voice window.
 - A Rime API key, for Rime's hosted Prism only.
 
