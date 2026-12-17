@@ -103,6 +103,12 @@ class FakePrism:
         self.timed_out.add(delegation_id)
         self.emit("session.delegation.done", delegation_id=delegation_id, status="failed")
 
+    def delegation_timed_out_unseen(self, delegation_id: str) -> None:
+        """Prism gave up waiting just now: it refuses advice with conflict, and its done event
+        has not reached the bridge yet."""
+        self.delegations.discard(delegation_id)
+        self.timed_out.add(delegation_id)
+
     def delegation_cancelled(self, delegation_id: str) -> None:
         """The delegation's call was deleted: Prism refuses later advice with conflict."""
         self.delegations.discard(delegation_id)

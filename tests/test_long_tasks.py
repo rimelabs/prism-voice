@@ -265,9 +265,11 @@ async def test_the_new_conversation_starts_with_what_was_said_before(monkeypatch
         assert "input_audio_buffer.append" in sent[1:]
 
 
-async def test_every_conversation_turns_off_prisms_barge_in_opener(monkeypatch, tmp_path):
-    # Prism opens a reply after the user cut one off with "Okay." or "Hmm." unless the
-    # conversation's first update turns that off, so a resumed conversation must say it again.
+async def test_every_conversation_delegates_and_turns_off_prisms_barge_in_opener(
+        monkeypatch, tmp_path):
+    # Only a conversation's first update can turn delegation on, and Prism opens a reply after
+    # the user cut one off with "Okay." or "Hmm." unless that update turns it off: a resumed
+    # conversation must say both again.
     async with running_call(monkeypatch, tmp_path, **FAST) as call:
         await pause(call)
         call.desk.on_plugin_event(wire.Typed("run the linter"))
@@ -276,6 +278,7 @@ async def test_every_conversation_turns_off_prisms_barge_in_opener(monkeypatch, 
                 await asyncio.sleep(0.01)
         await call.connections[1].next_sent("session.update")
         for conversation in call.connections:
+            assert conversation.settings["delegation"]["type"] == "client"
             assert conversation.settings["barge_in_opener"] == {"type": "none"}
 
 

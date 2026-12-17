@@ -37,8 +37,10 @@ async def quiet() -> None:
 async def test_first_update_turns_on_client_delegation(monkeypatch, tmp_path):
     async with running_call(monkeypatch, tmp_path) as call:
         session = call.prism.settings
-        assert session["delegation"]["type"] == "client"
-        assert session["delegation"]["client"] == {"timeout_ms": 300000}
+        # Prism's longest wait, and the hand-off line Prism says when a reply delegates first.
+        assert session["delegation"] == {
+            "type": "client", "client": {"timeout_ms": 300000},
+            "filler": {"type": "text", "text": "Claude Code is on it."}}
         names = {tool["function"]["name"] for tool in session["tools"]}
         assert names == {"check_claude_code", "stop_claude_code", "end_call", "set_voice"}
         # Its reply to the tool's output says the work stopped; a line before it would repeat it.
@@ -526,6 +528,16 @@ async def test_a_delegation_prism_gave_up_on_gets_no_late_answer(monkeypatch, tm
         call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Migrated.", reason="answer"))
         await call.prism.until(lambda: call.prism.proactive_replies())
         assert call.prism.answers("call_1") == []
+        assert any("Migrated." in note for note in call.prism.system_notes())
+
+
+async def test_a_result_prism_refuses_as_the_answer_is_announced_instead(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        await voice_task(call, "migrate the database", "call_1", "u1")
+        call.prism.delegation_timed_out_unseen("call_1")
+        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Migrated.", reason="answer"))
+        await call.prism.until(lambda: call.prism.proactive_replies())
+        assert call.prism.answers("call_1") == [{"answer": "Migrated."}]  # Refused: conflict.
         assert any("Migrated." in note for note in call.prism.system_notes())
 
 
