@@ -2,7 +2,8 @@
 
 stdin carries the plugin's events, one JSON line each; stdout carries the bridge's commands
 and nothing else, so everything else that writes to stdout is pointed at stderr. The bridge
-ends when stdin closes: the plugin unloaded, `/prism off`, or the session ended.
+ends when stdin closes or SIGTERM comes, as Claude Code sends both at `/prism off`, when the
+plugin unloads, and when the session ends.
 
 Settings come from the environment the plugin sets:
   PRISM_VOICE_PRISM_URL     Prism's /v1/realtime URL (default: Rime's production endpoint)
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -222,8 +224,9 @@ class PageService:
 
 
 async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> int:
-    """Serves the voice page until stdin closes or the user ends the call by voice; the exit
-    status. An exit the plugin didn't ask for leaves the band saying voice stopped, and why."""
+    """Serves the voice page until Claude Code stops the bridge or the user ends the call by
+    voice; the exit status. An exit the plugin didn't ask for leaves the band saying voice
+    stopped, and why. The one owner of the order the bridge stops in."""
     log = EventLog(settings.log_dir, "bridge")
     handover = VoiceHandover(handover_folder(os.environ), port_from(os.environ), log)
     # Whoever has the voice hands it over first. It writes its memory record before it answers,
@@ -244,19 +247,37 @@ async def serve(settings: CallSettings, rime_key: str, plugin: StdoutPlugin) -> 
     # the session's history, which the plugin sends right after the bridge starts.
     events = asyncio.create_task(read_events(desk, pages, log))
     ended = asyncio.create_task(desk.ended.wait())
+    terminated = asyncio.create_task(sigterm_received().wait())
     try:
         await pages.show_window()
-        await asyncio.wait({events, ended}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait({events, ended, terminated}, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for task in (events, ended):
+        # The call's memory first: Claude Code kills the bridge 2 s after asking it to stop, 0.5 s
+        # when the session exits (sigterm_received), and the steps after this can take longer:
+        # hosted Prism took 1 s to close a call, and a keeper takes up to KEEPER_START_S to
+        # start. desk.close() writes the record again, with what ending the call added.
+        desk.remember_call()
+        for task in (events, ended, terminated):
             task.cancel()
-        await asyncio.gather(events, ended, return_exceptions=True)
+        await asyncio.gather(events, ended, terminated, return_exceptions=True)
         await pages.stop()
         await desk.close()
         await runner.cleanup()
         log("bridge", "exit")
         log.close()
     return 0
+
+
+def sigterm_received() -> asyncio.Event:
+    """Set when SIGTERM comes, which then means stop, as stdin's end does. Claude Code stops the
+    bridge ($.process.close) by closing its stdin and, about 10 ms later, sending SIGTERM to its
+    whole process tree, uv included; it kills the tree 2 s after that, or 0.5 s when the session
+    itself exits (Claude Code 2.1.351). Python's default for SIGTERM is to die at once, before the
+    call is remembered. Handled from when a call can run: before that, dying at once loses
+    nothing."""
+    received = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, received.set)
+    return received
 
 
 def show_page(url: str, panel: Panel) -> None:

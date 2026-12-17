@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -19,14 +20,18 @@ from aiohttp import web
 from fakes import FakePrism
 
 from prism_voice.__main__ import DEFAULT_PORT, port_from, settings_from_env
+from prism_voice.handover import VoiceHandover
+from prism_voice.memory import MemoryPlaces, ProjectMemory
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMAND_TYPES = {"view", "submit", "abort"}
 
 
-async def fake_prism_server(prisms: list[FakePrism]):
+async def fake_prism_server(prisms: list[FakePrism], close_takes_s: float = 0.0):
+    """A Prism on a local socket. close_takes_s: how long it takes to answer the bridge's close,
+    as a hosted Prism's does over the network; the bridge's call ends only once it has."""
     async def handler(request):
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(autoclose=False)
         await ws.prepare(request)
         prism = FakePrism()
         prisms.append(prism)
@@ -39,6 +44,8 @@ async def fake_prism_server(prisms: list[FakePrism]):
         async for message in ws:
             if message.type is aiohttp.WSMsgType.TEXT:
                 await prism.send(message.data)
+        await asyncio.sleep(close_takes_s)
+        await ws.close()
         await prism.close()
         down.cancel()
         return ws
@@ -165,6 +172,85 @@ async def test_ending_the_call_by_voice_ends_the_bridge_with_the_reason_in_the_l
         if child.returncode is None:
             child.kill()
             await child.wait()
+        await runner.cleanup()
+
+
+# How Claude Code ends a held child, at /prism off or the session's end ($.process.close), as
+# measured on Claude Code 2.1.351: it closes the child's stdin, sends SIGTERM to the child's tree
+# about 10 ms later, and kills the tree 2 s after that, or 0.5 s when the session itself exits.
+SIGTERM_AFTER_S = 0.01
+KILL_AFTER_PRISM_OFF_S = 2.0
+KILL_AFTER_SESSION_EXIT_S = 0.5
+# Hosted Prism took 1.0 s to close a call at /prism off (2026-12-17): long after SIGTERM, and
+# after the kill when the session exits.
+HOSTED_PRISM_CLOSE_S = 1.0
+
+
+async def stop_as_claude_code_does(child, kill_after_s: float) -> None:
+    child.stdin.close()
+    await asyncio.sleep(SIGTERM_AFTER_S)
+    child.send_signal(signal.SIGTERM)
+    try:
+        async with asyncio.timeout(kill_after_s):
+            await child.wait()
+    except TimeoutError:
+        child.kill()
+        await child.wait()
+
+
+# /prism off leaves the bridge time to finish stopping; the session's exit kills it while Prism
+# is still closing, and the memory is already written.
+@pytest.mark.parametrize(("kill_after_s", "exit_status"), [
+    (KILL_AFTER_PRISM_OFF_S, 0), (KILL_AFTER_SESSION_EXIT_S, -signal.SIGKILL)],
+    ids=["prism off", "session exit"])
+async def test_a_call_claude_code_stops_mid_call_is_remembered_by_the_next(
+        tmp_path, own_handover_folder, kill_after_s, exit_status):
+    prisms: list[FakePrism] = []
+    runner, prism_url = await fake_prism_server(prisms, close_takes_s=HOSTED_PRISM_CLOSE_S)
+    project = "/work/calculator"
+    env = {**os.environ, "PRISM_VOICE_PRISM_URL": prism_url, "PRISM_VOICE_NO_WINDOW": "1",
+           "PRISM_VOICE_DATA_DIR": str(tmp_path), "PRISM_VOICE_PORT": "0",
+           "PRISM_VOICE_PROJECT": project, "PYTHONPATH": str(ROOT / "src")}
+    env.pop("RIME_API_KEY", None)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "prism_voice", env=env, cwd=tmp_path,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+    seen: list[str] = []
+    try:
+        url = (await read_command(child.stdout, "view", seen))["page"]
+        origin = "/".join(url.split("/", 3)[:3])
+        async with aiohttp.ClientSession() as http:
+            async with http.ws_connect(url + "ws", headers={"Origin": origin}):
+                async with asyncio.timeout(10):
+                    while not prisms or prisms[0].settings is None:
+                        await asyncio.sleep(0.05)
+                prism = prisms[0]
+                await asyncio.sleep(0.2)
+                prism.user_started("item_1")
+                prism.user_said("item_1", "add a test for the parser")
+                prism.delegate("resp_1", "call_1")
+                submit = await read_command(child.stdout, "submit", seen)
+                for event in (
+                    {"type": "turn.started", "turn": "u1", "task": submit["task"],
+                     "text": submit["text"]},
+                    {"type": "turn.ended", "turn": "u1", "answer": "Added it.", "reason": "answer"},
+                ):
+                    child.stdin.write((json.dumps(event) + "\n").encode())
+                await child.stdin.drain()
+                await prism.until(lambda: prism.answers("call_1"), timeout=10)
+                # Stopped with the page attached and Prism's conversation open.
+                await stop_as_claude_code_does(child, kill_after_s)
+        # What the next call in this project is told.
+        remembered = ProjectMemory(MemoryPlaces(store=tmp_path, project=project)).block(0)
+        assert 'the user asked Claude Code: "add a test for the parser"' in remembered
+        assert child.returncode == exit_status
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+        # A keeper the bridge left for its open page lets go when the next bridge asks.
+        await VoiceHandover(own_handover_folder, 0, lambda *_, **__: None).ask_holder()
         await runner.cleanup()
 
 
