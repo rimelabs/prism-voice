@@ -1,10 +1,11 @@
 """Prism's client delegation under the Rime Python SDK.
 
-The SDK (0.1.0a33) has no delegation yet. DelegatingSocket wraps the SDK's WebSocket: it puts
-`delegation` in the first session.update, hands session.delegation.* events to a listener, and
-sends a delegation's answer as a function_call_output, waiting for Prism's ack. Everything else
-(audio, barge-in, tools, history) goes through the SDK. Delete this shim once the SDK has
-delegation.
+The SDK (0.1.0a33) has no delegation yet, nor barge_in_opener. DelegatingSocket wraps the SDK's
+WebSocket: it puts `delegation` and `barge_in_opener` in the first session.update, hands
+session.delegation.* events to a listener, and sends a delegation's answer as a
+function_call_output, waiting for Prism's ack. Everything else (audio, barge-in, tools, history)
+goes through the SDK. Delete this shim once the SDK has delegation; from 0.1.0a34, connect takes
+barge_in_opener.
 """
 
 from __future__ import annotations
@@ -28,11 +29,13 @@ DelegationListener = Callable[["DelegatingSocket", dict[str, Any]], None]
 
 
 class DelegatingSocket:
-    """Wraps the SDK's WebSocket to carry client delegation, which the SDK doesn't know yet."""
+    """Wraps the SDK's WebSocket to carry client delegation and the barge-in opener, which the
+    SDK doesn't know yet."""
 
-    def __init__(self, socket: Any, delegation: dict[str, Any], on_delegation: DelegationListener):
+    def __init__(self, socket: Any, first_update: dict[str, Any],
+                 on_delegation: DelegationListener):
         self._socket = socket
-        self._delegation = delegation
+        self._first_update = first_update  # Session fields the SDK can't send.
         self._on_delegation = on_delegation
         self._configured = False
         self._acks: dict[str, asyncio.Future[None]] = {}
@@ -42,8 +45,8 @@ class DelegatingSocket:
         if not self._configured and isinstance(message, str):
             event = json.loads(message)
             if event.get("type") == "session.update":
-                # Only the first update can turn delegation on.
-                event["session"]["delegation"] = self._delegation
+                # Only the first update can turn delegation on. Later updates keep the opener.
+                event["session"].update(self._first_update)
                 message = json.dumps(event)
                 self._configured = True
         await self._socket.send(message)
@@ -90,8 +93,8 @@ class DelegatingSocket:
         return getattr(self._socket, name)
 
 
-# The delegation settings and listener for the session being opened in this context. The SDK
-# opens its socket in a task it creates, which copies this context.
+# The first update's added fields and the delegation listener for the session being opened in
+# this context. The SDK opens its socket in a task it creates, which copies this context.
 _opening: contextvars.ContextVar[tuple[dict[str, Any], DelegationListener] | None] = (
     contextvars.ContextVar("prism_voice_delegation", default=None)
 )
@@ -115,17 +118,20 @@ def _install_socket_wrapper() -> None:
 
 @contextlib.asynccontextmanager
 async def connect_with_delegation(
-    rime: Rime, *, delegation: dict[str, Any] | None, on_delegation: DelegationListener,
-    **settings: Any,
+    rime: Rime, *, delegation: dict[str, Any] | None, barge_in_opener: dict[str, Any],
+    on_delegation: DelegationListener, **settings: Any,
 ) -> AsyncIterator[r.RealtimeSession]:
-    """rime.realtime.connect, with this session's socket carrying client delegation. With
-    delegation None (tool mode) it is a plain connect."""
+    """rime.realtime.connect, with this session's first update carrying client delegation and
+    the barge-in opener. With delegation None (tool mode) it is a plain connect, without either:
+    tool mode is for Prisms older than barge_in_opener, which may refuse a field they don't
+    know."""
     if delegation is None:
         async with rime.realtime.connect(**settings) as session:
             yield session
         return
     _install_socket_wrapper()
-    token = _opening.set((delegation, on_delegation))
+    first_update = {"delegation": delegation, "barge_in_opener": barge_in_opener}
+    token = _opening.set((first_update, on_delegation))
     try:
         async with rime.realtime.connect(**settings) as session:
             _opening.reset(token)

@@ -1,4 +1,5 @@
-"""What Prism is told: its instructions, its tools, its hand-off line and its greeting."""
+"""What Prism is told: its instructions, its tools, its hand-off line, its greeting, and what
+its reply opens with after the user cuts in."""
 
 from __future__ import annotations
 
@@ -11,6 +12,9 @@ QUIET = r.PrismFiller(type="none")
 
 # Said when a reply hands a request to Claude Code before saying anything.
 HANDOFF_LINE = "Claude Code is on it."
+# After the user cuts a reply off, Prism opens its next reply with a word such as "Okay." or
+# "Hmm." unless told not to. Off, the reply starts with its answer.
+BARGE_IN_OPENER = {"type": "none"}
 # How a Partial answer tells Prism where Claude Code is; Prism says it as given.
 WAITING_FOR_OK = "Claude Code is waiting for your OK in the terminal to"
 STILL_WORKING = "Claude Code is still working on it."

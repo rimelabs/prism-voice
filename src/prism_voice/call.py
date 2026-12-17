@@ -38,6 +38,7 @@ from . import wire
 from .announcer import Announcer
 from .conversation import Conversation, Said
 from .instructions import (
+    BARGE_IN_OPENER,
     GREETING_AFTER_HISTORY_INSTRUCTION,
     GREETING_INSTRUCTION,
     LATER,
@@ -847,6 +848,7 @@ class VoiceCall:
                 async with connect_with_delegation(
                     self.rime,
                     delegation=self.desk.delegation,
+                    barge_in_opener=BARGE_IN_OPENER,
                     on_delegation=self._on_delegation,
                     endpoint=self.settings.prism_url,
                     voice=self.desk.speech.voice,
