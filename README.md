@@ -8,6 +8,15 @@ working: it is the same session, and Prism knows what you typed.
 
 ## Install
 
+You need:
+
+- Claude Code; tested on 2.1.351.
+- [uv](https://docs.astral.sh/uv/) on your `PATH`. The first `/prism` downloads the bridge's
+  Python packages, about 36 MB, and Python 3.13 if you don't have it. Without uv, `/prism`
+  answers only "prism-voice registered /prism but no answer came back".
+- Chrome, Edge, Chromium or Brave, for the voice window.
+- A Rime API key, for Rime's hosted Prism only.
+
 In a terminal:
 
 ```
@@ -15,7 +24,12 @@ claude plugin install prism-voice --marketplace rimelabs/prism-voice
 ```
 
 Or, in Claude Code, `/plugin install prism-voice --marketplace rimelabs/prism-voice`, and
-answer `y` to add the marketplace.
+answer `y` to add the marketplace. If you install from a terminal, a Claude Code session that is
+already open picks the plugin up within a few seconds; you don't need to restart it.
+
+Claude Code may warn that "a hook may approve or rewrite every tool call before you're asked".
+It says so when it can't check what a plugin's hooks do. This plugin only watches permission
+prompts, so that Prism can tell you one is waiting; it never answers one.
 
 Then, in Claude Code, run `/plugin configure prism-voice@prism-voice`. For Rime's hosted
 Prism, set **Rime API key** to your key, from [API Tokens](https://app.rime.ai/tokens) in the
@@ -27,14 +41,6 @@ defaults. If you set **Delegation** to `tool` for the hosted Prism before, set i
 For another Prism, see [Where it runs](#where-it-runs).
 
 Saving reloads the plugin. Type `/prism`. (`/config` lists the other options, but not the key.)
-
-You need:
-
-- Claude Code; tested on 2.1.346.
-- [uv](https://docs.astral.sh/uv/) on your `PATH`. The first `/prism` downloads the bridge's
-  Python packages, about 36 MB, and Python 3.13 if you don't have it.
-- Chrome, Edge, Chromium or Brave, for the voice window.
-- A Rime API key, for Rime's hosted Prism only.
 
 ## Use
 
@@ -62,7 +68,9 @@ Claude Code: working on "add a test for the date parser"
   too. If your prompt box never shows a grey suggestion, start `claude` with
   `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=1`.
 - A permission prompt shows as "waiting for your OK in the terminal". Prism says so; you answer
-  it in the terminal.
+  it in the terminal. In auto mode, Claude Code's default, few tool calls ask. In manual mode,
+  every command you haven't allowed asks, and Prism says each one: allow the ones you trust,
+  such as your test command, with `/permissions`.
 - "Use a different voice", "talk a bit faster" or a voice's name changes how Prism sounds.
 - "OK, let's stop here" or "bye" ends the call; Claude Code's work goes on. While Claude Code
   works, Prism asks first. `/prism` starts again, and Prism then says a voice request's result
