@@ -261,7 +261,6 @@ async function startBridge($: Engine, options: PluginOptions): Promise<void> {
   const root = $.plugin.root
   const env: Record<string, string> = {
     PRISM_VOICE_PRISM_URL: String(options.prism_url ?? ''),
-    PRISM_VOICE_DELEGATION: String(options.delegation ?? 'client'),
     PRISM_VOICE_VOICE: String(options.voice ?? ''),
     PRISM_VOICE_PORT: String(options.port ?? DEFAULT_PORT),
     PRISM_VOICE_PROGRESS_LINES: String(options.progress_lines ?? true),

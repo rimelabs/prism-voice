@@ -21,7 +21,6 @@ from prism_voice.instructions import (
     GREETING_INSTRUCTION,
     ONLY_THIS_CALL,
     WITH_MEMORY,
-    DelegationMode,
     prism_instructions,
 )
 from prism_voice.memory import (
@@ -103,7 +102,7 @@ async def test_prism_is_told_earlier_sessions_prompts_and_final_replies_and_clau
     async with running_call(monkeypatch, tmp_path, memory=where) as call:
         instructions = call.prism.settings["instructions"]
 
-    assert instructions == prism_instructions(DelegationMode.CLIENT, memory_block(instructions))
+    assert instructions == prism_instructions(memory_block(instructions))
     assert WITH_MEMORY in instructions and ONLY_THIS_CALL not in instructions
     assert memory_block(instructions) == (
         f"{HEADER}\n"
@@ -228,7 +227,7 @@ async def test_a_project_with_no_memory_gets_todays_instructions(monkeypatch, tm
     async with running_call(monkeypatch, tmp_path, memory=places(tmp_path)) as call:
         instructions = call.prism.settings["instructions"]
         await voice_task(call, "add a test", "call_1", "u1")
-    assert instructions == prism_instructions(DelegationMode.CLIENT)
+    assert instructions == prism_instructions()
     assert ONLY_THIS_CALL in instructions and HEADER not in instructions
 
 
@@ -249,5 +248,5 @@ async def test_memory_off_reads_nothing_and_writes_nothing(monkeypatch, tmp_path
         await voice_task(call, "add a test", "call_1", "u1")
         call.prism.tool_call("resp_voice", "tool_1", "set_voice", {"voice": "lyra"})
         await call.prism.tool_output_for("tool_1")
-    assert instructions == prism_instructions(DelegationMode.CLIENT)
+    assert instructions == prism_instructions()
     assert not (where.store / "memory").exists()

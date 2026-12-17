@@ -19,16 +19,6 @@
       "description": "Prism's /v1/realtime WebSocket URL; empty for Rime's hosted Prism.",
       "default": ""
     },
-    "delegation": {
-      "type": "string",
-      "title": "Delegation",
-      "description": "client: Prism's client delegation. tool: an ordinary tool call, for a Prism without client delegation.",
-      "options": [
-        "client",
-        "tool"
-      ],
-      "default": "client"
-    },
     "voice": {
       "type": "string",
       "title": "Voice",

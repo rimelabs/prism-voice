@@ -36,8 +36,7 @@ Then, in Claude Code, run `/plugin configure prism-voice@prism-voice`. For Rime'
 Prism, set **Rime API key** to your key, from [API Tokens](https://app.rime.ai/tokens) in the
 Rime dashboard. Claude Code keeps it with its credentials, not in `settings.json`, and the
 plugin hands it to the bridge in its environment only. The other options can keep their
-defaults. If you set **Delegation** to `tool` for the hosted Prism before, set it back to
-`client`.
+defaults.
 
 For another Prism, see [Where it runs](#where-it-runs).
 
@@ -156,8 +155,7 @@ long as the tab.
 
 To use a Prism other than Rime's hosted one, set Prism URL to its `/v1/realtime` WebSocket
 URL, such as `ws://127.0.0.1:<port>/v1/realtime`. Only Rime's hosted Prism needs a key.
-Prism releases before 20261216 have no client delegation; with one of those, set Delegation
-to `tool`.
+The plugin needs Prism 20261216 or later.
 
 ## Options
 
@@ -166,7 +164,6 @@ Set them with `/plugin configure prism-voice@prism-voice`. `/config` lists all b
 | Option | Default | |
 |---|---|---|
 | Rime API key | none | Needed only for Rime's hosted Prism. |
-| Delegation | `client` | How Prism hands work to Claude Code: `client` (Prism's client delegation) or `tool` (an ordinary tool call, for a Prism without client delegation). |
 | Prism URL | Rime's hosted Prism | Another Prism's `/v1/realtime` URL, which needs no key. |
 | Voice | Prism's default | A Prism voice name. |
 | Port | `8790` | The voice page's port. |

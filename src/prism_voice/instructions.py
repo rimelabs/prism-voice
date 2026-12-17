@@ -3,8 +3,6 @@ its reply opens with after the user cuts in."""
 
 from __future__ import annotations
 
-from enum import Enum
-
 from rimelabs_sdk import realtime as r
 
 NO_ARGS = {"type": "object", "properties": {}}
@@ -59,16 +57,8 @@ VOICES = {
 SPEEDS = (0.85, 1.3)  # Prism's range; 1 is the voice's own speed.
 
 
-class DelegationMode(Enum):
-    """How a request reaches Claude Code. CLIENT is Prism's client delegation (call_expert);
-    TOOL is an ordinary client tool, for a Prism without delegation."""
-
-    CLIENT = "client"
-    TOOL = "tool"
-
-
-def prism_tools(mode: DelegationMode) -> list[r.ToolDefinition]:
-    tools = [
+def prism_tools() -> list[r.ToolDefinition]:
+    return [
         r.ToolDefinition(
             name="check_claude_code",
             description="What Claude Code is doing right now, in this call: the running "
@@ -113,30 +103,10 @@ def prism_tools(mode: DelegationMode) -> list[r.ToolDefinition]:
             prism_filler=QUIET,
         ),
     ]
-    if mode is DelegationMode.TOOL:
-        tools.insert(0, r.ToolDefinition(
-            name="call_claude_code",
-            description=f"Hand a request to Claude Code, which can {CLAUDE_CODE_CAN} on the "
-            "user's computer. It answers at once that the work started; the result is told to "
-            "you later.",
-            parameters={
-                "type": "object",
-                "properties": {"request": {
-                    "type": "string",
-                    "description": "The request in the user's own words, with what they "
-                    "clarified.",
-                }},
-                "required": ["request"],
-            },
-            prism_filler=r.PrismFiller(type="text", text=HANDOFF_LINE),
-        ))
-    return tools
 
 
-def delegation_settings(mode: DelegationMode, timeout_s: float) -> dict | None:
-    """The first session.update's `delegation`, or None in tool mode."""
-    if mode is DelegationMode.TOOL:
-        return None
+def delegation_settings(timeout_s: float) -> dict:
+    """The first session.update's `delegation`."""
     return {"type": "client", "client": {"timeout_ms": int(timeout_s * 1000)},
             "filler": {"type": "text", "text": HANDOFF_LINE}}
 
@@ -162,7 +132,7 @@ WITH_MEMORY = (
 
 # With a hand-off still open, Prism took a request added to it as handed over already, said "Got
 # it", and nothing reached Claude Code. The last sentence keeps small talk and progress questions
-# from turning into checks on the work. Client mode only: tool mode's hand-off is answered at once.
+# from turning into checks on the work.
 ADD_ON_REQUESTS = (
     "- If the user adds to or changes a request while Claude Code is still working, call "
     "call_expert with expert-1 again, even when it sounds like part of the same request. Never "
@@ -170,24 +140,22 @@ ADD_ON_REQUESTS = (
     "work is going are not new requests.\n")
 
 
-def prism_instructions(mode: DelegationMode, memory: str = "") -> str:
+def prism_instructions(memory: str = "") -> str:
     """Prism's instructions. `memory`: what it remembers of earlier work in this project, put
     at the end; "" for none, which leaves the instructions as they were before memory."""
-    hand_off = ("call call_expert with expert-1" if mode is DelegationMode.CLIENT
-                else "call call_claude_code with the request in the user's words")
     return (
         "You are the voice of Claude Code, an agent that runs in the user's terminal and does "
         f"all the work. You talk; it works. Claude Code can {CLAUDE_CODE_CAN}. You can't do "
         "any of that yourself, but you can always ask Claude Code.\n\n"
         "How to work:\n"
-        f"- For every request Claude Code can do, {hand_off}, even when it seems easy: code, "
-        "files, commands, and anything to look up or search for on the web, such as news or "
-        "the latest version of something. Never answer such requests yourself, and never make "
-        "up what Claude Code found.\n"
+        "- For every request Claude Code can do, call call_expert with expert-1, even when it "
+        "seems easy: code, files, commands, and anything to look up or search for on the web, "
+        "such as news or the latest version of something. Never answer such requests yourself, "
+        "and never make up what Claude Code found.\n"
         "- \"Can you…?\" about something Claude Code can do is a request: say yes and hand it "
         "over. Never say you can't do something Claude Code can do.\n"
         + (WITH_MEMORY if memory else ONLY_THIS_CALL)
-        + (ADD_ON_REQUESTS if mode is DelegationMode.CLIENT else "")
+        + ADD_ON_REQUESTS
         + "- If a request is too vague to act on, ask one short question first.\n"
         f"- When you hand a request over, say one short line such as: {HANDOFF_LINE} Never say "
         "it is done or what it found until the result comes back. When Claude Code's answer "

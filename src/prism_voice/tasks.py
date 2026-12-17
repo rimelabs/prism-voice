@@ -131,11 +131,6 @@ class TaskBoard:
         task.set_words(request, prompt)
         return task
 
-    def set_prompt(self, task: Task, prompt: str) -> None:
-        """What a voice request not yet sent goes to Claude Code as; its name stays."""
-        if task.state is TaskState.QUEUED:
-            task.set_words(task.request, prompt)
-
     def add_to_request(self, task: Task, more: str, prompt: str) -> None:
         """More words for a voice request not yet sent to Claude Code, and its prompt with
         them."""

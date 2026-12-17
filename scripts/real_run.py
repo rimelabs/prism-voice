@@ -419,7 +419,7 @@ def claude_env(config: Path, anthropic_key: str | None = None) -> dict[str, str]
 
 
 def install_plugin(config: Path, project: Path, args) -> None:
-    options = {"prism_url": args.prism_url, "delegation": args.delegation, "port": args.port}
+    options = {"prism_url": args.prism_url, "port": args.port}
     if is_rime_hosted(args.prism_url or PRODUCTION_URL):
         options["rime_api_key"] = args.rime_key
     config.mkdir(parents=True)
@@ -798,7 +798,6 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--prism-url", default="")
-    parser.add_argument("--delegation", default="client", choices=["client", "tool"])
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--model", default="sonnet")
     parser.add_argument("--anthropic-key-file", type=Path,

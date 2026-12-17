@@ -6,7 +6,7 @@ or a notice waiting to be said), a note every keepalive_s keeps the conversation
 is the work's status, which also keeps Prism current for "how's it going?".
 
 A voice request whose result is owed as an announcement (its delegation got the Partial answer,
-or tool mode) also gets a spoken progress line once nobody has spoken for
+or failed) also gets a spoken progress line once nobody has spoken for
 progress_line_every_s: "Still running the tests, 12 minutes so far."
 """
 

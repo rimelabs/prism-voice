@@ -5,7 +5,6 @@ what the other side receives: the commands the plugin reads, the events Prism re
 """
 
 import asyncio
-import json
 
 import pytest
 from conftest import running_call
@@ -47,12 +46,11 @@ async def test_first_update_turns_on_client_delegation(monkeypatch, tmp_path):
                 in session["instructions"])
 
 
-@pytest.mark.parametrize("delegation", ["client", "tool"])
 async def test_prism_is_told_claude_code_can_search_the_web_and_can_you_is_a_request(
-        monkeypatch, tmp_path, delegation):
+        monkeypatch, tmp_path):
     # Prism is trained as a voice assistant that can't browse: told only about code, it
     # answered "can you search the web for…" with no.
-    async with running_call(monkeypatch, tmp_path, delegation=delegation) as call:
+    async with running_call(monkeypatch, tmp_path) as call:
         instructions = call.prism.settings["instructions"]
         assert "Claude Code can read, write and run code" in instructions
         assert "search the web and read web pages" in instructions
@@ -60,12 +58,11 @@ async def test_prism_is_told_claude_code_can_search_the_web_and_can_you_is_a_req
                 "it over. Never say you can't do something Claude Code can do.") in instructions
 
 
-@pytest.mark.parametrize("delegation", ["client", "tool"])
-async def test_prism_is_told_questions_about_the_project_go_to_claude_code(
-        monkeypatch, tmp_path, delegation):
+async def test_prism_is_told_questions_about_the_project_go_to_claude_code(monkeypatch,
+                                                                           tmp_path):
     # Asked "where did we leave off?" in a fresh session, Prism said it had no record of
     # earlier work; the status tool's "It has not run anything yet" seemed to agree.
-    async with running_call(monkeypatch, tmp_path, delegation=delegation) as call:
+    async with running_call(monkeypatch, tmp_path) as call:
         session = call.prism.settings
         assert ("- You know only what was said in this call. Questions about the project are "
                 "requests too: what was done before, where the work was left, what's left to "
@@ -87,16 +84,13 @@ async def test_prism_is_told_questions_about_the_project_go_to_claude_code(
 async def test_prism_is_told_to_hand_over_a_request_added_while_claude_code_works(monkeypatch,
                                                                                  tmp_path):
     # With a hand-off still open, Prism answered "Actually, add feet to meters too." with
-    # "Got it, feet to meters as well." and handed nothing over. Tool mode has no open hand-off:
-    # its tool is answered at once.
+    # "Got it, feet to meters as well." and handed nothing over.
     line = ("- If the user adds to or changes a request while Claude Code is still working, call "
             "call_expert with expert-1 again, even when it sounds like part of the same request. "
             "Never say you'll add something without handing it over. Small talk and questions "
             "about how the work is going are not new requests.\n")
     async with running_call(monkeypatch, tmp_path) as call:
         assert line in call.prism.settings["instructions"]
-    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
-        assert "call_expert" not in call.prism.settings["instructions"]
 
 
 async def test_prism_offers_its_voice_and_speed_when_asked_what_it_can_do(monkeypatch,
@@ -548,75 +542,14 @@ async def test_a_cancelled_delegation_stops_its_work_and_is_never_answered(
         assert call.prism.proactive_replies() == []
 
 
-async def test_tool_mode_offers_call_claude_code_and_announces_the_result(monkeypatch, tmp_path):
-    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
-        session = call.prism.settings
-        assert "delegation" not in session
-        assert {tool["function"]["name"] for tool in session["tools"]} == {
-            "call_claude_code", "check_claude_code", "stop_claude_code", "end_call", "set_voice"}
-        call.prism.tool_call("resp_1", "tool_1", "call_claude_code",
-                             {"request": "add a test for the parser"})
-        submit = await call.plugin.next("submit")
-        assert submit["text"] == "add a test for the parser"
-        output = json.loads((await call.prism.tool_output_for("tool_1"))["item"]["output"])
-        assert output["status"] == "pending"
-        call.prism.end_response("resp_1")  # Prism says the hand-off line and ends the reply.
-        call.desk.on_plugin_event(wire.TurnStarted(turn="u1", task=submit["task"],
-                                                   text=submit["text"]))
-        call.desk.on_plugin_event(wire.TurnEnded(turn="u1", answer="Added the test.",
-                                                 reason="answer"))
-        await call.prism.until(lambda: call.prism.proactive_replies())
-        assert any("Added the test." in note for note in call.prism.system_notes())
-
-
-async def test_in_tool_mode_prisms_own_question_goes_with_the_users_answer(monkeypatch, tmp_path):
-    # 12-12: in tool mode Claude Code got only Prism's rewording of the request, so after
-    # "Yes." to Prism's own question it didn't know what the yes was to.
-    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
-        call.prism.agent_said("resp_r", "Multiply is in. Want me to add divide too?")
-        say(call.prism, "item_1", "Yes.")
-        call.prism.tool_call("resp_1", "tool_1", "call_claude_code",
-                             {"request": "Add a divide function too."})
-        submit = await call.plugin.next("submit")
-        assert submit["text"] == (
-            f"{VOICE_HEADER}\n"
-            "Voice assistant: Multiply is in. Want me to add divide too?\n"
-            "User: Yes.\n"
-            'The voice assistant handed this over as: "Add a divide function too."')
-        # Prism's words name the task: "Yes." would tell the band nothing.
-        assert call.desk.board.latest().label() == '"Add a divide function too."'
-
-
-@pytest.mark.parametrize("handed_over, prompt", [
-    ("Add a test for the parser.", "add a test for the parser"),
-    ("Search the web for what's new in Python 3.14.",
-     'add a test for the parser\n'
-     'The voice assistant handed this over as: "Search the web for what\'s new in Python 3.14."'),
-], ids=["same-words", "reworded"])
-async def test_in_tool_mode_the_users_words_go_and_prisms_too_if_they_differ(
-        monkeypatch, tmp_path, handed_over, prompt):
-    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
-        say(call.prism, "item_1", "add a test for the parser")
-        call.prism.tool_call("resp_1", "tool_1", "call_claude_code", {"request": handed_over})
-        submit = await call.plugin.next("submit")
-        assert submit["text"] == prompt
-
-
-async def test_in_tool_mode_prism_says_only_the_hand_off_line(monkeypatch, tmp_path):
-    # Asked to go on after the pending output, Prism added "I'll let you know as soon as I have
-    # the answer." to every hand-off, or guessed how long the work would take.
-    async with running_call(monkeypatch, tmp_path, delegation="tool") as call:
-        call.prism.tool_call("resp_1", "tool_1", "call_claude_code", {"request": "run the tests"})
+async def test_prism_goes_on_with_its_reply_once_the_tool_output_is_in(monkeypatch, tmp_path):
+    async with running_call(monkeypatch, tmp_path) as call:
+        call.prism.tool_call("resp_1", "tool_1", "check_claude_code", {})
         await call.prism.tool_output_for("tool_1")
         call.prism.end_response("resp_1")
-        await quiet()
-        # Any other tool's output is still for Prism to say.
-        call.prism.tool_call("resp_2", "tool_2", "check_claude_code", {})
-        await call.prism.tool_output_for("tool_2")
-        call.prism.end_response("resp_2")
         await call.prism.until(lambda: continued(call.prism))
         await quiet()
-        assert continued(call.prism) == ["resp_2"]
+        assert continued(call.prism) == ["resp_1"]
 
 
 def continued(prism) -> list[str]:

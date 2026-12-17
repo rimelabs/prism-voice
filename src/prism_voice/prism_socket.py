@@ -118,17 +118,11 @@ def _install_socket_wrapper() -> None:
 
 @contextlib.asynccontextmanager
 async def connect_with_delegation(
-    rime: Rime, *, delegation: dict[str, Any] | None, barge_in_opener: dict[str, Any],
+    rime: Rime, *, delegation: dict[str, Any], barge_in_opener: dict[str, Any],
     on_delegation: DelegationListener, **settings: Any,
 ) -> AsyncIterator[r.RealtimeSession]:
     """rime.realtime.connect, with this session's first update carrying client delegation and
-    the barge-in opener. With delegation None (tool mode) it is a plain connect, without either:
-    tool mode is for Prisms older than barge_in_opener, which may refuse a field they don't
-    know."""
-    if delegation is None:
-        async with rime.realtime.connect(**settings) as session:
-            yield session
-        return
+    the barge-in opener."""
     _install_socket_wrapper()
     first_update = {"delegation": delegation, "barge_in_opener": barge_in_opener}
     token = _opening.set((first_update, on_delegation))

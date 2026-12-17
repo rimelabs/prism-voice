@@ -114,7 +114,7 @@ const BAND = {
   },
 } as const
 
-test('/prism starts the bridge with the key in its environment, not its argv', { options: { rime_api_key: KEY, delegation: 'tool', port: 9001 } }, async ($, on) => {
+test('/prism starts the bridge with the key in its environment, not its argv', { options: { rime_api_key: KEY, port: 9001 } }, async ($, on) => {
   engine(on)
   const clock = mock.clock(on)
   const bridge = fakeBridge(on)
@@ -126,7 +126,6 @@ test('/prism starts the bridge with the key in its environment, not its argv', {
   expect(open.argv.at(-1)).toBe('prism-voice-bridge')
   expect(open.argv.join(' ')).not.toContain(KEY)
   expect(open.env?.RIME_API_KEY).toBe(KEY)
-  expect(open.env?.PRISM_VOICE_DELEGATION).toBe('tool')
   expect(open.env?.PRISM_VOICE_PORT).toBe('9001')
   expect(open.env?.PRISM_VOICE_DATA_DIR).toBe('/data/prism-voice')
   expect(open.env?.PRISM_VOICE_PROGRESS_LINES).toBe('true')

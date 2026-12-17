@@ -48,7 +48,7 @@ async def check(columns: int, args: argparse.Namespace) -> bool:
     project, config = out / "project", out / "claude-config"
     make_project(project)
     install_plugin(config, project, SimpleNamespace(
-        model="sonnet", prism_url=NO_PRISM, delegation="client", port=args.port))
+        model="sonnet", prism_url=NO_PRISM, port=args.port))
     env = claude_env(config, args.anthropic_key)
     # As over SSH or VS Code Remote: no window opens, and the band gives its longest hint.
     env.setdefault("SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22")

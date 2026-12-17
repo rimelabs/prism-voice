@@ -9,7 +9,6 @@ audio Prism hears, the call's state on the page and in the band.
 import asyncio
 import json
 
-import pytest
 from conftest import running_call
 from fakes import FakeClock
 from test_call import say, voice_task
@@ -266,13 +265,10 @@ async def test_the_new_conversation_starts_with_what_was_said_before(monkeypatch
         assert "input_audio_buffer.append" in sent[1:]
 
 
-@pytest.mark.parametrize(("delegation", "opener"), [("client", {"type": "none"}), ("tool", None)])
-async def test_every_client_delegation_conversation_turns_off_prisms_barge_in_opener(
-        monkeypatch, tmp_path, delegation, opener):
+async def test_every_conversation_turns_off_prisms_barge_in_opener(monkeypatch, tmp_path):
     # Prism opens a reply after the user cut one off with "Okay." or "Hmm." unless the
     # conversation's first update turns that off, so a resumed conversation must say it again.
-    # Tool mode leaves the setting out: it is for Prisms older than it.
-    async with running_call(monkeypatch, tmp_path, delegation=delegation, **FAST) as call:
+    async with running_call(monkeypatch, tmp_path, **FAST) as call:
         await pause(call)
         call.desk.on_plugin_event(wire.Typed("run the linter"))
         async with asyncio.timeout(3):
@@ -280,7 +276,7 @@ async def test_every_client_delegation_conversation_turns_off_prisms_barge_in_op
                 await asyncio.sleep(0.01)
         await call.connections[1].next_sent("session.update")
         for conversation in call.connections:
-            assert conversation.settings.get("barge_in_opener") == opener
+            assert conversation.settings["barge_in_opener"] == {"type": "none"}
 
 
 # --- Ending the call --------------------------------------------------------------------------------

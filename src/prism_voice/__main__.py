@@ -7,7 +7,6 @@ plugin unloads, and when the session ends.
 
 Settings come from the environment the plugin sets:
   PRISM_VOICE_PRISM_URL     Prism's /v1/realtime URL (default: Rime's production endpoint)
-  PRISM_VOICE_DELEGATION    client (Prism's client delegation) or tool (an ordinary tool)
   PRISM_VOICE_VOICE         a Prism voice; empty for Prism's default
   PRISM_VOICE_PORT          the voice page's port on 127.0.0.1 (default 8790; 0 for any free one)
   PRISM_VOICE_PROGRESS_LINES  false for no spoken progress lines during long tasks
@@ -84,7 +83,6 @@ def settings_from_env() -> CallSettings:
     log_dir = os.environ.get("PRISM_VOICE_LOG_DIR") or str(data_dir() / "logs")
     return CallSettings(
         prism_url=os.environ.get("PRISM_VOICE_PRISM_URL") or PRODUCTION_URL,
-        delegation=os.environ.get("PRISM_VOICE_DELEGATION") or "client",
         voice=os.environ.get("PRISM_VOICE_VOICE") or None,
         progress_line_every_s=(None if progress_lines_off(os.environ)
                                else CallSettings.progress_line_every_s),
@@ -169,7 +167,7 @@ class PageService:
         # localhost, not 127.0.0.1: the name a forwarded port is opened under too.
         self.url = f"http://localhost:{port}/{key.value}/"
         self.log("bridge", "ready", port=port, prism=self.settings.prism_url,
-                 delegation=self.settings.delegation.value, log=str(self.log.path))
+                 log=str(self.log.path))
         self.desk.panel.page_served(self.url, reach_without_window(os.environ))
         self.desk.panel.call(wire.Voice.WAITING_FOR_PAGE)  # Taken back: no longer moved.
         return True

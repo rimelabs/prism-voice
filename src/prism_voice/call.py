@@ -46,7 +46,6 @@ from .instructions import (
     SPEEDS,
     STILL_WORKING,
     WAITING_FOR_OK,
-    DelegationMode,
     delegation_settings,
     prism_instructions,
     prism_tools,
@@ -77,7 +76,6 @@ PAUSED_NOTICE = "Paused while nothing runs. Speak to resume."
 @dataclass(frozen=True)
 class CallSettings:
     prism_url: str = PRODUCTION_URL
-    delegation: DelegationMode = DelegationMode.CLIENT
     voice: str | None = None
     delegation_timeout_s: float = 300.0  # Prism's maximum for client delegation.
     answer_by_s: float = 270.0  # A Partial answer goes out before Prism gives up.
@@ -99,9 +97,6 @@ class CallSettings:
     permission_pair_s: float = 1.0
     log_dir: Path = Path("logs")
     memory: MemoryPlaces | None = None  # None: Prism remembers nothing between calls.
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "delegation", DelegationMode(self.delegation))
 
 
 class PluginLink(Protocol):
@@ -222,11 +217,11 @@ class Desk:
     # --- What Prism is offered -----------------------------------------------------------
     @property
     def tools(self) -> list[r.ToolDefinition]:
-        return prism_tools(self.settings.delegation)
+        return prism_tools()
 
     @property
     def instructions(self) -> str:
-        return prism_instructions(self.settings.delegation, self.memory_block)
+        return prism_instructions(self.memory_block)
 
     @property
     def memory_block(self) -> str:
@@ -239,8 +234,8 @@ class Desk:
         return self.recap.note(PAST_CHARS - len(self.memory_block))
 
     @property
-    def delegation(self) -> dict | None:
-        return delegation_settings(self.settings.delegation, self.settings.delegation_timeout_s)
+    def delegation(self) -> dict:
+        return delegation_settings(self.settings.delegation_timeout_s)
 
     # --- The plugin's events --------------------------------------------------------------
     def on_plugin_event(self, event: wire.PluginEvent) -> None:
@@ -403,17 +398,8 @@ class Desk:
             self.settings.answer_by_s, self._deadline_passed, request)
         await self._send_with_follow_on(request, said, offered, request_number)
 
-    async def _take_tool_request(self, request: VoiceRequest, request_number: int) -> None:
-        """Tool mode's hand-off: what was said goes to Claude Code as in client mode, with
-        Prism's own wording of the request, which also names the task."""
-        said = await self.conversation.take(self.settings.transcript_wait_s)
-        offered, self._offered = self._offered, None
-        handed_over = request.task.request
-        self.board.set_prompt(request.task, said.prompt(offered, handed_over))
-        await self._send_with_follow_on(request, said, offered, request_number, handed_over)
-
     async def _send_with_follow_on(self, request: VoiceRequest, said: Said, offered: str | None,
-                                   request_number: int, handed_over: str | None = None) -> None:
+                                   request_number: int) -> None:
         """Sends a voice request to Claude Code once the user is done with it: words they say
         right after the hand-off join it."""
         more = await self.conversation.follow_on(request_number, self.settings.follow_on_s,
@@ -422,8 +408,7 @@ class Desk:
             return  # Stopped while it waited; the stop settled its delegation, if any.
         if more.user_words:
             said = Said(said.lines + more.lines)
-            self.board.add_to_request(request.task, more.user_words,
-                                      said.prompt(offered, handed_over))
+            self.board.add_to_request(request.task, more.user_words, said.prompt(offered))
             self.log("desk", "follow_on", task=request.task.id, text=more.user_words)
         self.plugin.send(wire.Submit(task=request.task.id, text=request.task.prompt_text(),
                                      request=request.task.request))
@@ -497,20 +482,11 @@ class Desk:
             request.deadline = None
 
     # --- Prism's client tools ----------------------------------------------------------------
-    async def on_tool_call(self, name: str, arguments: dict[str, Any]) -> str:
+    def on_tool_call(self, name: str) -> str:
         if name == "check_claude_code":
             return self.board.status_text()
         if name == "stop_claude_code":
             return self.stop(StoppedBy.PRISM)
-        if name == "call_claude_code" and self.settings.delegation is DelegationMode.TOOL:
-            text = str(arguments.get("request") or "").strip()
-            if not text:
-                return "Nothing went to Claude Code: the request was empty. Ask the user."
-            # Queued now, so a check or a stop sees it; sent once what was said is in.
-            request = self._queue(text, Delivery.ANNOUNCE)
-            self._spawn(self._take_tool_request(request, self.conversation.cut()))
-            return json.dumps({"status": "pending", "message": (
-                "Claude Code is working on it. Its result will be told to you when it is done.")})
         return f"There is no tool named {name}."
 
     # --- Ending the call ---------------------------------------------------------------------
@@ -667,23 +643,9 @@ _SHOWN_AS = {Link.CONNECTING: wire.Voice.CONNECTING, Link.LIVE: wire.Voice.LISTE
              Link.PAUSED: wire.Voice.PAUSED, Link.CLOSED: wire.Voice.CLOSED}
 
 
-# Tools whose reply Prism isn't asked to go on with: their filler, the hand-off line, said all
-# there is until the result. Asked to go on, Prism added "I'll let you know as soon as I have
-# the answer." to every hand-off, or guessed how long the work would take.
-SAID_BY_FILLER = {"call_claude_code"}
-
-
-@dataclass(eq=False)
-class ToolRound:
-    """One reply's tool calls."""
-
-    calls: list[asyncio.Task[None]] = field(default_factory=list)
-    goes_on: bool = False  # Whether Prism goes on with the reply once the outputs are in.
-
-
 class ToolRounds:
-    """Answers each client tool call as it arrives; continues the reply once its round ends,
-    unless the round only handed work to Claude Code."""
+    """Answers each client tool call as it arrives, and has Prism go on with the reply once the
+    reply has ended and all its calls are answered."""
 
     def __init__(self, session: r.RealtimeSession,
                  answer: Callable[[str, dict[str, Any]], Awaitable[str]],
@@ -691,18 +653,17 @@ class ToolRounds:
         self.session = session
         self.answer = answer
         self.log = log
-        self._open: dict[str, ToolRound] = {}  # By response id.
+        self._open: dict[str, list[asyncio.Task[None]]] = {}  # Calls by their reply's id.
         self._rounds: set[asyncio.Task[None]] = set()
 
     def on_call(self, call: r.ToolCall) -> None:
-        tool_round = self._open.setdefault(call.call.response_id, ToolRound())
-        tool_round.calls.append(asyncio.create_task(self._answer(call)))
-        tool_round.goes_on = tool_round.goes_on or call.name not in SAID_BY_FILLER
+        self._open.setdefault(call.call.response_id, []).append(
+            asyncio.create_task(self._answer(call)))
 
     def on_response_ended(self, ended: r.ResponseEnded) -> None:
-        tool_round = self._open.pop(ended.response.response_id, None)
-        if tool_round is not None:
-            closing = asyncio.create_task(self._close_round(ended, tool_round))
+        calls = self._open.pop(ended.response.response_id, None)
+        if calls is not None:
+            closing = asyncio.create_task(self._close_round(ended, calls))
             self._rounds.add(closing)
             closing.add_done_callback(self._rounds.discard)
 
@@ -718,9 +679,10 @@ class ToolRounds:
         except RimeError as error:
             self.log("prism", "tool.output.failed", call_id=call.call.call_id, error=str(error))
 
-    async def _close_round(self, ended: r.ResponseEnded, tool_round: ToolRound) -> None:
-        await asyncio.gather(*tool_round.calls, return_exceptions=True)
-        if ended.status != "completed" or not tool_round.goes_on:
+    async def _close_round(self, ended: r.ResponseEnded,
+                           calls: list[asyncio.Task[None]]) -> None:
+        await asyncio.gather(*calls, return_exceptions=True)
+        if ended.status != "completed":
             return
         try:
             await self.session.continue_reply(ended.response)
@@ -910,7 +872,7 @@ class VoiceCall:
             return output
         if name == "set_voice":
             return await self._set_voice(arguments)
-        return await self.desk.on_tool_call(name, arguments)
+        return self.desk.on_tool_call(name)
 
     async def _close_after_goodbye(self, goodbye: Goodbye) -> None:
         """Ends the call once the goodbye has played: the reply after end_call's round, then the
